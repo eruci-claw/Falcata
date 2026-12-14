@@ -106,7 +106,7 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
       const double label = (y > 0.0) ? 1.0 : 0.0;
       const double softplus = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
       loss = softplus - label * z;
-    } else {
+    } else if (valid_metric_kind == 3) {
       // 3 = binary_focal
       const double z = sigmoid * f;
       const double label = (y > 0.0) ? 1.0 : 0.0;
@@ -116,6 +116,14 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
       const double bce = softplus - label * z;
       const double alpha_t = (focal_alpha >= 0.0) ? ((label > 0.5) ? focal_alpha : (1.0 - focal_alpha)) : 1.0;
       loss = alpha_t * std::pow(std::max(0.0, 1.0 - pt), focal_gamma) * bce;
+    } else {
+      // 4 = cross_entropy
+      const double prob = StableSigmoidCpu(f);
+      const double log_eps = 1.0e-12;
+      const double a = y * std::log((prob > log_eps) ? prob : log_eps);
+      const double b = static_cast<double>(1.0f - labels[row]) *
+                       std::log(((1.0 - prob) > log_eps) ? (1.0 - prob) : log_eps);
+      loss = -(a + b);
     }
     sum_loss += w * loss;
     sum_w += w;
@@ -133,6 +141,10 @@ inline bool IsRegressionL2ObjectiveName(const std::string& obj) {
 inline bool IsBinaryObjectiveName(const std::string& obj) {
   return obj == "binary" || obj == "binary_logloss" || obj == "focal" ||
          obj == "binary_focal" || obj == "focal_loss";
+}
+
+inline bool IsCrossEntropyObjectiveName(const std::string& obj) {
+  return obj == "cross_entropy" || obj == "xentropy";
 }
 
 }  // namespace detail
@@ -163,8 +175,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   if (num_iterations <= 0) {
     Log::Fatal("FLC_EnsembleTrainCPU: num_iterations (%d) must be > 0", num_iterations);
   }
-  if (valid_metric_kind < 0 || valid_metric_kind > 3) {
-    Log::Fatal("FLC_EnsembleTrainCPU: invalid valid_metric_kind %d (expected 0..3)", valid_metric_kind);
+  if (valid_metric_kind < 0 || valid_metric_kind > 4) {
+    Log::Fatal("FLC_EnsembleTrainCPU: invalid valid_metric_kind %d (expected 0..4)", valid_metric_kind);
   }
   if (early_stopping_mode < 0 || early_stopping_mode > 2) {
     Log::Fatal("FLC_EnsembleTrainCPU: invalid early_stopping_mode %d (expected 0..2)", early_stopping_mode);
@@ -172,11 +184,13 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   const data_size_t num_data = train_data->num_data();
   const label_t* labels = train_data->metadata().label();
   const label_t* orig_weights = train_data->metadata().weights();
+  const bool has_init_score = (train_data->metadata().init_score() != nullptr);
   if (labels == nullptr) {
     Log::Fatal("FLC_EnsembleTrainCPU: training Dataset has no labels");
   }
-  if (train_data->metadata().init_score() != nullptr) {
-    Log::Fatal("FLC_EnsembleTrainCPU: Dataset init_score is not supported");
+  if (has_init_score && train_data->metadata().num_init_score() != static_cast<int64_t>(num_data)) {
+    Log::Fatal("FLC_EnsembleTrainCPU: Dataset init_score must have length num_data (%d); got %lld",
+               num_data, static_cast<long long>(train_data->metadata().num_init_score()));
   }
   if (train_data->metadata().query_boundaries() != nullptr) {
     Log::Fatal("FLC_EnsembleTrainCPU: ranking/query datasets are not supported");
@@ -191,9 +205,10 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   base_config.Set(base_map);
   const bool base_is_reg = detail::IsRegressionL2ObjectiveName(base_config.objective);
   const bool base_is_bin = detail::IsBinaryObjectiveName(base_config.objective);
-  if (!base_is_reg && !base_is_bin) {
+  const bool base_is_xent = detail::IsCrossEntropyObjectiveName(base_config.objective);
+  if (!base_is_reg && !base_is_bin && !base_is_xent) {
     Log::Fatal(
-        "FLC_EnsembleTrainCPU: only regression (L2), binary, and focal objectives are supported; got '%s'",
+        "FLC_EnsembleTrainCPU: only regression (L2), binary, focal, and cross_entropy objectives are supported; got '%s'",
         base_config.objective.c_str());
   }
   if (base_config.num_class != 1) {
@@ -210,6 +225,10 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   if ((valid_metric_kind == 2 || valid_metric_kind == 3) && !base_is_bin) {
     Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (logloss/focal) requires a binary/focal objective; got '%s'",
                valid_metric_kind, base_config.objective.c_str());
+  }
+  if (valid_metric_kind == 4 && !base_is_xent) {
+    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=4 (cross_entropy) requires a cross_entropy objective; got '%s'",
+               base_config.objective.c_str());
   }
   OMP_SET_NUM_THREADS(base_config.num_threads);
 
@@ -229,6 +248,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     bool stopped = false;
     bool has_valid = false;
     bool is_binary = false;
+    bool is_xentropy = false;
     double train_prior = 0.0;
   };
 
@@ -267,13 +287,18 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (st.config.boosting == std::string("dart") && early_stopping_rounds > 0 && early_stopping_mode != 0) {
       Log::Fatal("FLC_EnsembleTrainCPU: member %d uses boosting=dart which does not support early stopping on CPU", m);
     }
+    if (st.config.boosting == std::string("rf") && has_init_score) {
+      Log::Fatal("FLC_EnsembleTrainCPU: member %d uses boosting=rf which does not support Dataset init_score", m);
+    }
     if (st.config.num_class != 1 ||
         (!detail::IsRegressionL2ObjectiveName(st.config.objective) &&
-         !detail::IsBinaryObjectiveName(st.config.objective))) {
+         !detail::IsBinaryObjectiveName(st.config.objective) &&
+         !detail::IsCrossEntropyObjectiveName(st.config.objective))) {
       Log::Fatal("FLC_EnsembleTrainCPU: member %d resolved to unsupported objective '%s' (num_class=%d)",
                  m, st.config.objective.c_str(), st.config.num_class);
     }
     st.is_binary = detail::IsBinaryObjectiveName(st.config.objective);
+    st.is_xentropy = detail::IsCrossEntropyObjectiveName(st.config.objective);
 
     // Build uint8_t row_mult using the exact same CPU policies as CUDA.
     const uint32_t stream_id = static_cast<uint32_t>(m);
@@ -342,7 +367,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         const double w = static_cast<double>(mult) *
                          ((orig_weights != nullptr) ? static_cast<double>(orig_weights[i]) : 1.0);
         w_tot += w;
-        if (labels[i] > 0.0f) {
+        if (st.is_xentropy) {
+          w_pos += w * static_cast<double>(labels[i]);
+        } else if (labels[i] > 0.0f) {
           w_pos += w;
         }
       }
@@ -564,8 +591,9 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       }
       for (size_t idx = 0; idx < st.valid_rows.size(); ++idx) {
         double val = oof_src[idx];
-        if (st.is_binary && !oof_raw_score) {
-          val = detail::StableSigmoidCpu(st.config.sigmoid * val);
+        if ((st.is_binary || st.is_xentropy) && !oof_raw_score) {
+          const double eff_sig = st.is_xentropy ? 1.0 : st.config.sigmoid;
+          val = detail::StableSigmoidCpu(eff_sig * val);
         }
         result.oof_predictions[group_offset + static_cast<size_t>(st.valid_rows[idx])] = val;
       }

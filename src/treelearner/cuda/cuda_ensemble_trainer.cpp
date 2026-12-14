@@ -40,6 +40,10 @@ bool IsBinaryObjective(const std::string& obj) {
   return obj == "binary" || obj == "binary_logloss";
 }
 
+bool IsCrossEntropyObjective(const std::string& obj) {
+  return obj == "cross_entropy" || obj == "xentropy";
+}
+
 struct CUDAEventGuard {
   cudaEvent_t ev = nullptr;
   ~CUDAEventGuard() {
@@ -113,8 +117,12 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   if (!base_config_.forcedsplits_filename.empty()) {
     Log::Fatal("CUDAEnsembleTrainer does not support forcedsplits_filename.");
   }
-  if (train_data_->metadata().init_score() != nullptr) {
-    Log::Fatal("CUDAEnsembleTrainer does not support Dataset init_score.");
+  const double* host_init_score = train_data_->metadata().init_score();
+  has_dataset_init_score_ = (host_init_score != nullptr);
+  if (has_dataset_init_score_ &&
+      train_data_->metadata().num_init_score() != static_cast<int64_t>(num_data_)) {
+    Log::Fatal("CUDAEnsembleTrainer requires single-output Dataset init_score of length num_data (%d); got %lld.",
+               num_data_, static_cast<long long>(train_data_->metadata().num_init_score()));
   }
 
   gpu_device_id_ = base_config_.gpu_device_id >= 0 ? base_config_.gpu_device_id : 0;
@@ -124,8 +132,10 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     obj_kind_ = ObjKind::kRegressionL2;
   } else if (IsBinaryObjective(base_config_.objective)) {
     obj_kind_ = ObjKind::kBinary;
+  } else if (IsCrossEntropyObjective(base_config_.objective)) {
+    obj_kind_ = ObjKind::kCrossEntropy;
   } else {
-    Log::Fatal("CUDAEnsembleTrainer currently supports regression (L2), binary, and focal objectives; got '%s'.",
+    Log::Fatal("CUDAEnsembleTrainer currently supports regression (L2), binary, focal, and cross_entropy objectives; got '%s'.",
                base_config_.objective.c_str());
   }
 
@@ -146,6 +156,12 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     cuda_weights_.Resize(static_cast<size_t>(num_data_));
     CopyFromHostToCUDADevice<label_t>(cuda_weights_.RawData(), host_weights, static_cast<size_t>(num_data_),
                                       __FILE__, __LINE__);
+  }
+
+  if (has_dataset_init_score_) {
+    cuda_init_score_.Resize(static_cast<size_t>(num_data_));
+    CopyFromHostToCUDADevice<double>(cuda_init_score_.RawData(), host_init_score, static_cast<size_t>(num_data_),
+                                     __FILE__, __LINE__);
   }
 
   if (has_fold_masks_) {
@@ -192,6 +208,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                  k, ms.config.boosting.c_str());
     }
     if (ms.config.boosting == "rf") {
+      if (has_dataset_init_score_) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu uses boosting=rf which does not support Dataset init_score.", k);
+      }
       ms.is_rf = true;
       if (ms.config.rf_breiman_leaves) {
         if (ms.config.honest) {
@@ -428,7 +447,7 @@ void CUDAEnsembleTrainer::ComputeMemberStatsAndInitScore(MemberState* m,
     pavg = std::max(pavg, static_cast<double>(kEpsilon));
     m->train_prior = pavg;
 
-    if (!m->config.boost_from_average) {
+    if (has_dataset_init_score_ || !m->config.boost_from_average) {
       m->init_score = 0.0;
     } else if (m->config.focal_gamma > 0.0 || m->config.focal_alpha >= 0.0) {
       m->init_score = BinaryLogloss::SolveFocalInitScore(
@@ -440,9 +459,30 @@ void CUDAEnsembleTrainer::ComputeMemberStatsAndInitScore(MemberState* m,
     return;
   }
 
+  if (obj_kind_ == ObjKind::kCrossEntropy) {
+    m->need_train = true;
+    m->label_w_neg = 1.0;
+    m->label_w_pos = 1.0;
+    if (sum_w <= 0.0) {
+      m->train_prior = 0.5;
+      m->init_score = 0.0;
+      return;
+    }
+    double pavg = sum_l / sum_w;
+    pavg = std::min(pavg, 1.0 - static_cast<double>(kEpsilon));
+    pavg = std::max(pavg, static_cast<double>(kEpsilon));
+    m->train_prior = pavg;
+    if (has_dataset_init_score_ || !m->config.boost_from_average) {
+      m->init_score = 0.0;
+    } else {
+      m->init_score = std::log(pavg / (1.0f - pavg));
+    }
+    return;
+  }
+
   m->need_train = true;
   m->train_prior = 0.0;
-  if (!m->config.boost_from_average || sum_w <= 0.0) {
+  if (has_dataset_init_score_ || !m->config.boost_from_average || sum_w <= 0.0) {
     m->init_score = 0.0;
   } else {
     m->init_score = sum_l / sum_w;
@@ -584,7 +624,13 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids, const uint8_t* ba
     }
 
     m.cuda_scores.Resize(static_cast<size_t>(num_data_));
-    EnsembleLaunchFillDouble(m.cuda_scores.RawData(), m.init_score, num_data_, nullptr);
+    if (has_dataset_init_score_) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          m.cuda_scores.RawData(), cuda_init_score_.RawDataReadOnly(),
+          sizeof(double) * static_cast<size_t>(num_data_), cudaMemcpyDeviceToDevice, nullptr));
+    } else {
+      EnsembleLaunchFillDouble(m.cuda_scores.RawData(), m.init_score, num_data_, nullptr);
+    }
 
     if (m.config.bagging_fraction < 1.0 - kEpsilon && m.config.bagging_freq > 0) {
       m.d_eff_row_mult.Resize(static_cast<size_t>(num_data_));
@@ -755,6 +801,22 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   if (es_int < static_cast<int>(EnsembleEarlyStoppingMode::kNone) ||
       es_int > static_cast<int>(EnsembleEarlyStoppingMode::kPerFold)) {
     Log::Fatal("CUDAEnsembleTrainer::Train invalid early_stopping_mode %d.", es_int);
+  }
+  if (has_fold_masks_) {
+    if ((valid_metric_kind == EnsembleValidMetricKind::kL2 ||
+         valid_metric_kind == EnsembleValidMetricKind::kRMSE) &&
+        obj_kind_ != ObjKind::kRegressionL2) {
+      Log::Fatal("CUDAEnsembleTrainer::Train valid_metric_kind (L2/RMSE) requires regression L2 objective.");
+    }
+    if ((valid_metric_kind == EnsembleValidMetricKind::kBinaryLogloss ||
+         valid_metric_kind == EnsembleValidMetricKind::kBinaryFocal) &&
+        obj_kind_ != ObjKind::kBinary) {
+      Log::Fatal("CUDAEnsembleTrainer::Train valid_metric_kind (binary_logloss/binary_focal) requires binary/focal objective.");
+    }
+    if (valid_metric_kind == EnsembleValidMetricKind::kCrossEntropy &&
+        obj_kind_ != ObjKind::kCrossEntropy) {
+      Log::Fatal("CUDAEnsembleTrainer::Train valid_metric_kind (cross_entropy) requires cross_entropy objective.");
+    }
   }
   const int eff_oof_groups = std::max(1, num_oof_groups);
   const int K = static_cast<int>(members_.size());
@@ -1048,6 +1110,11 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
             !is_constant_hessian_, exec_stream, m.init_score);
+      } else if (obj_kind_ == ObjKind::kCrossEntropy) {
+        EnsembleLaunchCrossEntropyGradients(
+            grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
+            first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
+            exec_stream, m.init_score);
       } else {
         EnsembleLaunchBinaryGradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
@@ -1821,8 +1888,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
       for (size_t pos = 0; pos < host_valid.size(); ++pos) {
         double s = host_scores[pos];
-        if (!oof_raw_score && obj_kind_ == ObjKind::kBinary) {
-          s = 1.0 / (1.0 + std::exp(-sig * s));
+        if (!oof_raw_score && (obj_kind_ == ObjKind::kBinary || obj_kind_ == ObjKind::kCrossEntropy)) {
+          const double eff_sig = (obj_kind_ == ObjKind::kCrossEntropy) ? 1.0 : sig;
+          s = 1.0 / (1.0 + std::exp(-eff_sig * s));
         }
         result.oof_predictions[group_offset + static_cast<size_t>(host_valid[pos])] = s;
       }
