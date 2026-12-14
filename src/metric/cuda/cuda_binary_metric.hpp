@@ -17,6 +17,7 @@
 
 #include "cuda_regression_metric.hpp"
 #include "../binary_metric.hpp"
+#include "../xentropy_metric.hpp"
 
 namespace Falcata {
 
@@ -85,6 +86,30 @@ class CUDABinaryErrorMetric: public CUDABinaryMetricInterface<BinaryErrorMetric,
     } else {
       return label <= 0;
     }
+  }
+};
+
+class CUDACrossEntropyMetric: public CUDABinaryMetricInterface<CrossEntropyMetric, CUDACrossEntropyMetric> {
+ public:
+  explicit CUDACrossEntropyMetric(const Config& config);
+
+  virtual ~CUDACrossEntropyMetric() {}
+
+  __device__ static double MetricOnPointCUDA(label_t label, double score, const double /*param*/) {
+    const double log_arg_epsilon = 1.0e-12;
+    double a = static_cast<double>(label);
+    if (score > log_arg_epsilon) {
+      a *= log(score);
+    } else {
+      a *= log(log_arg_epsilon);
+    }
+    double b = static_cast<double>(1.0f - label);
+    if (1.0f - score > log_arg_epsilon) {
+      b *= log(1.0f - score);
+    } else {
+      b *= log(log_arg_epsilon);
+    }
+    return -(a + b);
   }
 };
 

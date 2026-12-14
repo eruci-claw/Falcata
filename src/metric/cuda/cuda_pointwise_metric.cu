@@ -142,6 +142,8 @@ template void CUDAPointwiseMetricInterface<BinaryFocalMetric, CUDABinaryFocalMet
 template void CUDAPointwiseMetricInterface<BinaryFocalMetric, CUDABinaryFocalMetric>::LaunchEvalKernelFusedSigmoid(const double* raw_score, double sigmoid, double* sum_loss, double* sum_weight) const;
 template void CUDAPointwiseMetricInterface<BinaryErrorMetric, CUDABinaryErrorMetric>::LaunchEvalKernel(const double* score, double* sum_loss, double* sum_weight) const;
 template void CUDAPointwiseMetricInterface<BinaryErrorMetric, CUDABinaryErrorMetric>::LaunchEvalKernelFusedSigmoid(const double* raw_score, double sigmoid, double* sum_loss, double* sum_weight) const;
+template void CUDAPointwiseMetricInterface<CrossEntropyMetric, CUDACrossEntropyMetric>::LaunchEvalKernel(const double* score, double* sum_loss, double* sum_weight) const;
+template void CUDAPointwiseMetricInterface<CrossEntropyMetric, CUDACrossEntropyMetric>::LaunchEvalKernelFusedSigmoid(const double* raw_score, double sigmoid, double* sum_loss, double* sum_weight) const;
 
 }  // namespace Falcata
 

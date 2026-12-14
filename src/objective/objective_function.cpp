@@ -52,8 +52,7 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
   } else if (type == std::string("multiclassova")) {
     return new CUDAMulticlassOVA(config);
   } else if (type == std::string("cross_entropy")) {
-    Log::Warning("Objective cross_entropy is not implemented in cuda version. Fall back to boosting on CPU.");
-    return new CrossEntropy(config);
+    return new CUDACrossEntropy(config);
   } else if (type == std::string("cross_entropy_lambda")) {
     Log::Warning("Objective cross_entropy_lambda is not implemented in cuda version. Fall back to boosting on CPU.");
     return new CrossEntropyLambda(config);
@@ -78,7 +77,7 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
 bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "huber", "fair", "poisson", "binary",
-                                "lambdarank", "rank_xendcg", "multi_regression", "multiclass", "multiclassova"}) {
+                                "cross_entropy", "lambdarank", "rank_xendcg", "multi_regression", "multiclass", "multiclassova"}) {
     if (type == std::string(cuda_type)) {
       return true;
     }

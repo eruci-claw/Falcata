@@ -69,8 +69,7 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
     } else if (type == std::string("multi_rmse") || type == std::string("multi_regression")) {
       return new CUDAMultiRMSEMetric(config);
     } else if (type == std::string("cross_entropy")) {
-      Log::Warning("Metric cross_entropy is not implemented in cuda version. Fall back to evaluation on CPU.");
-      return new CrossEntropyMetric(config);
+      return new CUDACrossEntropyMetric(config);
     } else if (type == std::string("cross_entropy_lambda")) {
       Log::Warning("Metric cross_entropy_lambda is not implemented in cuda version. Fall back to evaluation on CPU.");
       return new CrossEntropyLambdaMetric(config);

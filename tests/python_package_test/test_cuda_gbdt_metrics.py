@@ -201,9 +201,11 @@ def _check_metrics(booster, X, y, metric, tag):
 @pytest.mark.parametrize(
     ("first", "second", "label", "metric"),
     [
-        # device objective -> host objective, and back
+        # device objective -> device objective and device objective <-> host objective
         ("binary", "cross_entropy", "binary", "binary_logloss"),
         ("cross_entropy", "binary", "binary", "binary_logloss"),
+        ("regression", "tweedie", "count", "l2"),
+        ("tweedie", "regression", "count", "l2"),
         # update(fobj=...) resets the objective to "none" (host): the device regression objective before it
         ("regression", "custom", "reg", "l2"),
     ],
