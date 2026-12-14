@@ -56,9 +56,11 @@ _VALID_METRIC_L2 = 0
 _VALID_METRIC_RMSE = 1
 _VALID_METRIC_BINARY_LOGLOSS = 2
 _VALID_METRIC_BINARY_FOCAL = 3
+_VALID_METRIC_CROSS_ENTROPY = 4
 
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
+_XENTROPY_OBJECTIVES = frozenset({"cross_entropy", "xentropy"})
 
 # Aggregation mode constants matching C++ Falcata::kEnsembleAgg*
 _AGG_MARGIN_MEAN = 0
@@ -759,8 +761,12 @@ class Ensemble:
         obj_raw = _get_param_by_aliases(self.params, "objective", "regression")
         obj_str = str(obj_raw).lower()
         self._is_binary: bool = obj_str in _BINARY_OBJECTIVES
-        self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or float(self.params.get("focal_gamma", 0.0)) > 0.0
-        self._sigmoid: float = float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
+        self._is_xentropy: bool = obj_str in _XENTROPY_OBJECTIVES
+        self._is_prob_output: bool = self._is_binary or self._is_xentropy
+        self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or (
+            self._is_binary and float(self.params.get("focal_gamma", 0.0)) > 0.0
+        )
+        self._sigmoid: float = 1.0 if self._is_xentropy else float(_get_param_by_aliases(self.params, "sigmoid", 1.0))
         self._member_sigmoids: List[float] = []
         self._member_is_rf: List[bool] = []
 
@@ -831,22 +837,31 @@ class Ensemble:
                 m0 = str(m_list[0]).lower()
                 if m0 == "":
                     pass
-                elif not self._is_binary and m0 in ("rmse", "l2_root", "root_mean_squared_error"):
+                elif not self._is_prob_output and m0 in ("rmse", "l2_root", "root_mean_squared_error"):
                     kind = _VALID_METRIC_RMSE
-                elif not self._is_binary and m0 in ("l2", "regression", "regression_l2", "mse", "mean_squared_error"):
+                elif not self._is_prob_output and m0 in ("l2", "regression", "regression_l2", "mse", "mean_squared_error"):
                     kind = _VALID_METRIC_L2
                 elif self._is_binary and m0 in ("binary_focal", "focal", "focal_loss"):
                     kind = _VALID_METRIC_BINARY_FOCAL
                 elif self._is_binary and m0 in ("binary_logloss", "binary"):
                     kind = _VALID_METRIC_BINARY_LOGLOSS
+                elif self._is_xentropy and m0 in ("cross_entropy", "xentropy"):
+                    kind = _VALID_METRIC_CROSS_ENTROPY
                 elif require_supported:
-                    supported = "binary_logloss, binary_focal" if self._is_binary else "l2, rmse"
+                    if self._is_xentropy:
+                        supported = "cross_entropy"
+                    elif self._is_binary:
+                        supported = "binary_logloss, binary_focal"
+                    else:
+                        supported = "l2, rmse"
                     raise ValueError(
                         f"Ensemble fold validation does not support metric={m0!r} "
                         f"(supported for this objective: {supported})"
                     )
         if kind is None:
-            if self._is_focal:
+            if self._is_xentropy:
+                kind = _VALID_METRIC_CROSS_ENTROPY
+            elif self._is_focal:
                 kind = _VALID_METRIC_BINARY_FOCAL
             elif self._is_binary:
                 kind = _VALID_METRIC_BINARY_LOGLOSS
@@ -939,9 +954,6 @@ class Ensemble:
                     )
             train_set = Dataset(X, label=y, params=ds_params, free_raw_data=True).construct()
 
-        if train_set.get_init_score() is not None:
-            raise FalcataError("Ensemble.fit does not support Dataset init_score.")
-
         k = self.members_spec.k
         num_data = train_set.num_data()
 
@@ -970,14 +982,15 @@ class Ensemble:
 
         # Resolve empirical true_prior (matching Dataset sample weights if present) and BalancedRUS(ratio="auto").
         labels_arr = np.asarray(train_set.get_label(), dtype=np.float32).ravel()
-        if self._is_binary and labels_arr.size > 0:
+        if self._is_prob_output and labels_arr.size > 0:
+            target_vals = (labels_arr > 0) if self._is_binary else labels_arr.astype(np.float64)
             weights_arr = train_set.get_weight()
             if weights_arr is not None:
                 w_vec = np.asarray(weights_arr, dtype=np.float64).ravel()
                 w_sum = float(np.sum(w_vec))
-                self.true_prior_ = float(np.sum(w_vec * (labels_arr > 0)) / w_sum) if w_sum > 0.0 else None
+                self.true_prior_ = float(np.sum(w_vec * target_vals) / w_sum) if w_sum > 0.0 else None
             else:
-                self.true_prior_ = float(np.mean(labels_arr > 0))
+                self.true_prior_ = float(np.mean(target_vals))
         else:
             self.true_prior_ = None
 
@@ -1034,7 +1047,9 @@ class Ensemble:
             for alias in _ConfigAliases.get("num_iterations"):
                 per_member_ov[i].pop(alias, None)
             m_max_iters.append(int(mi_val))
-            member_sigmoids.append(float(_get_param_by_aliases(per_member_ov[i], "sigmoid", self._sigmoid)))
+            member_sigmoids.append(
+                1.0 if self._is_xentropy else float(_get_param_by_aliases(per_member_ov[i], "sigmoid", self._sigmoid))
+            )
 
         # Optional cost-bucketed packing: order members by (boosting_kind, max_iters, num_leaves, max_depth)
         # so concurrent waves have homogeneous tree shapes, then un-permute results to original order.
@@ -1279,7 +1294,7 @@ class Ensemble:
                 shifted = raw_margin + float(np.dot(w_arr, deltas))
                 return (
                     shifted
-                    if (raw_score or not self._is_binary)
+                    if (raw_score or not self._is_prob_output)
                     else _stable_sigmoid(self._member_sigmoids[0] * shifted)
                 )
 
@@ -1336,7 +1351,7 @@ class Ensemble:
         return _aggregate_predictions_cpu(
             raw_mat,
             agg_mode=agg_mode,
-            is_binary=self._is_binary,
+            is_binary=self._is_prob_output,
             raw_score=raw_score,
             weights=w_arr,
             prior_deltas=deltas,
@@ -1457,7 +1472,7 @@ class Ensemble:
                 _c_str(param_str),
                 ctypes.c_int(deterministic),
                 ctypes.c_int(agg_mode),
-                ctypes.c_int(1 if self._is_binary else 0),
+                ctypes.c_int(1 if self._is_prob_output else 0),
                 ctypes.c_int(1 if raw_score else 0),
                 w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,

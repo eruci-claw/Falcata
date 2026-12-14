@@ -55,6 +55,7 @@ enum class EnsembleValidMetricKind : int {
   kRMSE = 1,
   kBinaryLogloss = 2,
   kBinaryFocal = 3,
+  kCrossEntropy = 4,
 };
 
 /*! \brief Execution & cost diagnostics returned for Ensemble.cost_report(). */
@@ -113,7 +114,7 @@ class CUDAEnsembleTrainer {
                             int num_oof_groups = 1);
 
  private:
-  enum class ObjKind { kRegressionL2, kBinary };
+  enum class ObjKind { kRegressionL2, kBinary, kCrossEntropy };
 
   struct MemberState {
     Config config;
@@ -200,13 +201,15 @@ class CUDAEnsembleTrainer {
   bool has_fold_masks_ = false;
   bool has_base_row_mult_ = false;
   bool has_dataset_weights_ = false;
+  bool has_dataset_init_score_ = false;
   bool any_member_has_mask_ = false;
 
   std::unique_ptr<ObjectiveFunction> template_objective_;
 
-  // Device copies of dataset labels, optional weights, optional fold_ids, optional base_row_mult.
+  // Device copies of dataset labels, optional weights, optional init_score, optional fold_ids, optional base_row_mult.
   CUDAVector<label_t> cuda_labels_;
   CUDAVector<label_t> cuda_weights_;
+  CUDAVector<double> cuda_init_score_;
   CUDAVector<uint8_t> cuda_fold_ids_;
   CUDAVector<uint8_t> cuda_base_row_mult_;
 
@@ -263,6 +266,12 @@ void EnsembleLaunchBinaryGradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, data_size_t first_active_row,
     double sigmoid, double label_w_neg, double label_w_pos, double focal_gamma,
+    data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
+    double const_score = 0.0);
+
+void EnsembleLaunchCrossEntropyGradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, data_size_t first_active_row,
     data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
     double const_score = 0.0);
 

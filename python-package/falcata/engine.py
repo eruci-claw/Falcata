@@ -1591,11 +1591,6 @@ def _try_batched_cuda_cv(
 
         if fobj is not None or feval is not None or fpreproc is not None or init_model is not None or eval_train_metric:
             _reject("fobj, feval, fpreproc, init_model, and eval_train_metric require the legacy CV loop")
-        has_init_score = (
-            train_set.init_score is not None if train_set._handle is None else train_set.get_init_score() is not None
-        )
-        if has_init_score:
-            _reject("Dataset init_score is not supported in batched CUDA CV")
 
         boosting = None
         for alias in _ConfigAliases.get("boosting"):
@@ -1652,8 +1647,9 @@ def _try_batched_cuda_cv(
         )
         is_focal = obj in ("focal", "binary_focal", "focal_loss")
         is_bin = obj in ("binary", "binary_logloss") or is_focal
-        if not (is_reg or is_bin):
-            _reject(f"objective={obj!r} (only regression L2, binary, and focal are supported)")
+        is_xent = obj in ("cross_entropy", "xentropy")
+        if not (is_reg or is_bin or is_xent):
+            _reject(f"objective={obj!r} (only regression L2, binary, focal, and cross_entropy are supported)")
 
         from .ensemble import (  # noqa: PLC0415
             _ES_MEAN,
@@ -1661,6 +1657,7 @@ def _try_batched_cuda_cv(
             _ES_PER_FOLD,
             _VALID_METRIC_BINARY_FOCAL,
             _VALID_METRIC_BINARY_LOGLOSS,
+            _VALID_METRIC_CROSS_ENTROPY,
             _VALID_METRIC_L2,
             _VALID_METRIC_RMSE,
             _run_ensemble_train_cuda,
@@ -1677,6 +1674,9 @@ def _try_batched_cuda_cv(
             if is_reg:
                 metric_name = "l2"
                 valid_metric_kind = _VALID_METRIC_L2
+            elif is_xent:
+                metric_name = "cross_entropy"
+                valid_metric_kind = _VALID_METRIC_CROSS_ENTROPY
             elif is_focal:
                 metric_name = "binary_focal"
                 valid_metric_kind = _VALID_METRIC_BINARY_FOCAL
@@ -1700,6 +1700,9 @@ def _try_batched_cuda_cv(
             elif is_bin and m0 in ("binary_focal", "focal", "focal_loss"):
                 metric_name = "binary_focal"
                 valid_metric_kind = _VALID_METRIC_BINARY_FOCAL
+            elif is_xent and m0 in ("cross_entropy", "xentropy"):
+                metric_name = "cross_entropy"
+                valid_metric_kind = _VALID_METRIC_CROSS_ENTROPY
             else:
                 _reject(f"metric={m0!r} is not supported for objective={obj!r}")
 
@@ -1724,8 +1727,6 @@ def _try_batched_cuda_cv(
                     _reject(f"callback {type(cb).__name__} is not supported in batched CUDA CV")
 
         full_data = train_set.construct()
-        if full_data.get_init_score() is not None:
-            _reject("Dataset init_score is not supported in batched CUDA CV")
         num_data = full_data.num_data()
         if num_data <= 0:
             _reject("empty dataset")

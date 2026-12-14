@@ -832,7 +832,7 @@ def test_ensemble_predict_respects_best_iteration_and_fold_validation():
 
 @cuda_only
 def test_cv_strict_fold_complement_and_unsupported_params_rejected():
-    """Batched CV rejects overlapping/non-complement fold splits and unsupported goss/reg_sqrt/init_score."""
+    """Batched CV rejects overlapping/non-complement fold splits and unsupported goss/reg_sqrt."""
     X, y = _make_regression_data(n=400, f=10, seed=117)
     ds = flc.Dataset(X, label=y, params={"device_type": "cuda"}).construct()
     bad_folds = [
@@ -1639,3 +1639,189 @@ def test_cpu_ensemble_train_and_override_classification():
             early_stopping_rounds=2,
             early_stopping_mode="per_fold",
         )
+
+
+def test_ensemble_cross_entropy_and_init_score_parity_cpu():
+    """CPU Ensemble supports cross_entropy (soft [0,1] labels) and Dataset init_score with standalone parity."""
+    rng = np.random.default_rng(404)
+    n, f = 320, 10
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    w_true = rng.standard_normal(f).astype(np.float32)
+    init_score = (0.4 * rng.standard_normal(n)).astype(np.float64)
+    logits = init_score + 0.6 * (X @ w_true)
+    y_soft = (1.0 / (1.0 + np.exp(-logits))).astype(np.float32)
+    weights = rng.uniform(0.5, 2.0, size=n).astype(np.float32)
+
+    ds = flc.Dataset(
+        X, label=y_soft, weight=weights, init_score=init_score, params={"device_type": "cpu"}
+    ).construct()
+    base = {
+        "objective": "cross_entropy",
+        "device_type": "cpu",
+        "num_leaves": 7,
+        "learning_rate": 0.1,
+        "feature_fraction": 0.8,
+        "verbose": -1,
+    }
+    member_dicts = [
+        {"seed": s, "bagging_seed": s, "feature_fraction_seed": s, "extra_seed": s}
+        for s in (42, 43, 44)
+    ]
+    ens = flc.Ensemble(params=base, members=member_dicts, num_boost_round=8).fit(ds)
+    for m_dict, bst in zip(member_dicts, ens.boosters_):
+        ref = flc.train({**base, **m_dict}, ds, num_boost_round=8)
+        np.testing.assert_allclose(
+            bst.predict(X, raw_score=True), ref.predict(X, raw_score=True), rtol=1e-11, atol=1e-11
+        )
+        np.testing.assert_allclose(bst.predict(X), ref.predict(X), rtol=1e-11, atol=1e-11)
+
+    # Fold CV + OOF includes Dataset init_score on held-out rows
+    fids = np.arange(n, dtype=np.uint8) % 4
+    ens_cv = flc.Ensemble(params=base, members=flc.Bags(4)).fit(
+        ds, num_boost_round=8, fold_ids=fids, early_stopping_rounds=4, return_oof=True, oof_raw_score=True
+    )
+    for fold_idx, bst in enumerate(ens_cv.boosters_):
+        mask = fids == fold_idx
+        expected_raw = init_score[mask] + bst.predict(X[mask], raw_score=True, num_iteration=bst.best_iteration)
+        np.testing.assert_allclose(ens_cv.oof_predictions_[mask], expected_raw, rtol=1e-11, atol=1e-11)
+
+    # boosting=rf + init_score must be rejected cleanly
+    with pytest.raises(flc.basic.FalcataError, match="init_score"):
+        flc.Ensemble(
+            params={
+                "objective": "cross_entropy",
+                "boosting": "rf",
+                "bagging_fraction": 0.8,
+                "bagging_freq": 1,
+                "device_type": "cpu",
+                "verbose": -1,
+            },
+            members=2,
+        ).fit(ds, num_boost_round=4)
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["regression", "binary", "cross_entropy"])
+def test_cuda_ensemble_init_score_parity_all_objectives(objective):
+    """CUDAEnsembleTrainer with Dataset init_score matches standalone flc.train() bit-for-bit."""
+    rng = np.random.default_rng(701)
+    n, f = 2048, 16
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    w_true = rng.standard_normal(f).astype(np.float32)
+    init_score = (0.35 * rng.standard_normal(n)).astype(np.float64)
+    weights = rng.uniform(0.5, 2.0, size=n).astype(np.float32)
+    raw = init_score + 0.7 * (X @ w_true)
+    if objective == "regression":
+        y = (raw + 0.3 * rng.standard_normal(n)).astype(np.float32)
+    elif objective == "binary":
+        y = (raw + 0.3 * rng.standard_normal(n) > 0.0).astype(np.float32)
+    else:
+        y = (1.0 / (1.0 + np.exp(-raw))).astype(np.float32)
+
+    base = {
+        "objective": objective,
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "deterministic": True,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "learning_rate": 0.08,
+        "feature_fraction": 0.75,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, weight=weights, init_score=init_score, params=base).construct()
+    member_dicts = [
+        {"seed": s, "bagging_seed": s, "feature_fraction_seed": s, "extra_seed": s}
+        for s in (42, 43, 44)
+    ]
+    ens = flc.Ensemble(params=base, members=member_dicts, num_boost_round=20).fit(ds)
+    for m_dict, bst in zip(member_dicts, ens.boosters_):
+        ref = flc.train({**base, **m_dict}, ds, num_boost_round=20)
+        if objective in ("binary", "cross_entropy"):
+            assert _tree_md5(bst) == _tree_md5(ref)
+            rtol, atol = 1e-12, 1e-12
+        else:
+            # Weighted regression multiplies (score - label) in fp64 vs CUDARegressionL2 fp32 (~1 ULP).
+            rtol, atol = 1e-6, 1e-6
+        np.testing.assert_allclose(
+            bst.predict(X[:256], raw_score=True),
+            ref.predict(X[:256], raw_score=True),
+            rtol=rtol,
+            atol=atol,
+        )
+        np.testing.assert_allclose(bst.predict(X[:256]), ref.predict(X[:256]), rtol=rtol, atol=atol)
+
+
+@cuda_only
+def test_cuda_ensemble_cross_entropy_boost_from_score_cv_and_predict():
+    """CUDAEnsembleTrainer supports cross_entropy without init_score, CV+OOF, batched flc.cv, and prediction modes."""
+    rng = np.random.default_rng(709)
+    n, f = 2048, 14
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    w_true = rng.standard_normal(f).astype(np.float32)
+    init_score = (0.5 * rng.standard_normal(n)).astype(np.float64)
+    y_soft = (1.0 / (1.0 + np.exp(-(0.4 + 0.7 * (X @ w_true))))).astype(np.float32)
+    weights = rng.uniform(0.5, 1.5, size=n).astype(np.float32)
+
+    base = {
+        "objective": "cross_entropy",
+        "device_type": "cuda",
+        "quant_mode": "fixedpoint",
+        "deterministic": True,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+        "feature_fraction": 0.8,
+        "verbose": -1,
+    }
+    # 1. Without init_score: BoostFromScore parity with standalone flc.train
+    ds_no_init = flc.Dataset(X, label=y_soft, weight=weights, params=base).construct()
+    members = [{"seed": s, "bagging_seed": s, "feature_fraction_seed": s, "extra_seed": s} for s in (10, 11, 12)]
+    ens = flc.Ensemble(params=base, members=members, num_boost_round=15).fit(ds_no_init)
+    for m_dict, bst in zip(members, ens.boosters_):
+        ref = flc.train({**base, **m_dict}, ds_no_init, num_boost_round=15)
+        np.testing.assert_allclose(bst.predict(X[:200]), ref.predict(X[:200]), rtol=1e-6, atol=1e-6)
+    expected_prior = float(np.sum(weights * y_soft) / np.sum(weights))
+    assert ens.true_prior_ == pytest.approx(expected_prior, rel=1e-6)
+
+    # 2. Ensemble.predict margin_mean and prob_mean return probabilities in (0, 1)
+    p_margin = ens.predict(X[:128], aggregate="margin_mean", raw_score=False)
+    p_prob = ens.predict(X[:128], aggregate="prob_mean", raw_score=False)
+    raw_mem = ens.predict(X[:128], members=True, raw_score=True)
+    np.testing.assert_allclose(p_margin, 1.0 / (1.0 + np.exp(-raw_mem.mean(axis=1))), rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(p_prob, (1.0 / (1.0 + np.exp(-raw_mem))).mean(axis=1), rtol=1e-10, atol=1e-10)
+
+    # 3. CV + init_score + OOF + batched flc.cv parity against legacy flc.cv(batched=False)
+    ds_init = flc.Dataset(X, label=y_soft, weight=weights, init_score=init_score, params=base).construct()
+    fids = (np.arange(n, dtype=np.uint8) % 4)
+    ens_cv = flc.Ensemble(params=base, members=flc.Bags(4)).fit(
+        ds_init,
+        num_boost_round=12,
+        fold_ids=fids,
+        early_stopping_rounds=5,
+        early_stopping_mode="per_fold",
+        return_oof=True,
+        oof_raw_score=False,
+    )
+    for fold_idx, bst in enumerate(ens_cv.boosters_):
+        mask = fids == fold_idx
+        expected_raw = init_score[mask] + bst.predict(X[mask], raw_score=True, num_iteration=bst.best_iteration)
+        expected_prob = 1.0 / (1.0 + np.exp(-expected_raw))
+        np.testing.assert_allclose(ens_cv.oof_predictions_[mask], expected_prob, rtol=1e-10, atol=1e-10)
+
+    idx = np.arange(n)
+    splits = [(idx[fids != f], idx[fids == f]) for f in range(4)]
+    cv_batched = flc.cv(base, ds_init, num_boost_round=10, folds=splits, batched=True)
+    cv_legacy = flc.cv(base, ds_init, num_boost_round=10, folds=splits, batched=False)
+    assert "valid cross_entropy-mean" in cv_batched
+    np.testing.assert_allclose(
+        cv_batched["valid cross_entropy-mean"], cv_legacy["valid cross_entropy-mean"], rtol=5e-3, atol=5e-3
+    )
+
+    # 4. boosting=rf + init_score rejected on CUDA
+    with pytest.raises(flc.basic.FalcataError, match="init_score"):
+        flc.Ensemble(
+            params={**base, "boosting": "rf", "bagging_fraction": 0.8, "bagging_freq": 1},
+            members=2,
+        ).fit(ds_init, num_boost_round=4)
