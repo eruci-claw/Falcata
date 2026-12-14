@@ -40,6 +40,8 @@ CUDABinaryFocalMetric::CUDABinaryFocalMetric(const Config& config):CUDABinaryMet
 
 CUDABinaryErrorMetric::CUDABinaryErrorMetric(const Config& config):CUDABinaryMetricInterface<BinaryErrorMetric, CUDABinaryErrorMetric>(config) {}
 
+CUDACrossEntropyMetric::CUDACrossEntropyMetric(const Config& config):CUDABinaryMetricInterface<CrossEntropyMetric, CUDACrossEntropyMetric>(config) {}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

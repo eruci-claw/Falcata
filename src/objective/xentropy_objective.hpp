@@ -211,7 +211,7 @@ class CrossEntropy: public ObjectiveFunction {
     return std::log(pavg / (1.0f - pavg));
   }
 
- private:
+ protected:
   /*! \brief Number of data points */
   data_size_t num_data_;
   /*! \brief Pointer for label */

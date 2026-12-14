@@ -56,6 +56,32 @@ void CUDABinaryLogloss::Init(const Metadata& metadata, data_size_t num_data) {
   }
 }
 
+CUDACrossEntropy::CUDACrossEntropy(const Config& config)
+    : CUDAObjectiveInterface<CrossEntropy>(config) {
+  cuda_label_ = nullptr;
+  cuda_weights_ = nullptr;
+}
+
+CUDACrossEntropy::CUDACrossEntropy(const std::vector<std::string>& strs)
+    : CUDAObjectiveInterface<CrossEntropy>(strs) {
+  cuda_label_ = nullptr;
+  cuda_weights_ = nullptr;
+}
+
+CUDACrossEntropy::~CUDACrossEntropy() {}
+
+void CUDACrossEntropy::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDAObjectiveInterface<CrossEntropy>::Init(metadata, num_data);
+  cuda_label_ = metadata.cuda_metadata()->cuda_label();
+  cuda_weights_ = metadata.cuda_metadata()->cuda_weights();
+  cuda_boost_from_score_.Resize(1);
+  SetCUDAMemory<double>(cuda_boost_from_score_.RawData(), 0, 1, __FILE__, __LINE__);
+  cuda_sum_weights_.Resize(1);
+  SetCUDAMemory<double>(cuda_sum_weights_.RawData(), 0, 1, __FILE__, __LINE__);
+  cuda_init_block_sums_.Resize(
+    2 * static_cast<size_t>((num_data + CALC_INIT_SCORE_BLOCK_SIZE_BINARY - 1) / CALC_INIT_SCORE_BLOCK_SIZE_BINARY));
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

@@ -806,6 +806,266 @@ void CUDABinaryLogloss::LaunchResetOVACUDALabelKernel() const {
   ResetOVACUDALabelKernel<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(ova_class_id_, num_data_, cuda_ova_label_.RawData());
 }
 
+template <bool USE_WEIGHT>
+__global__ void BoostFromScoreKernel_1_CrossEntropy(const label_t* cuda_labels, const data_size_t num_data,
+                                                    double* block_sums, const label_t* cuda_weights) {
+  __shared__ double shared_buffer[WARPSIZE];
+  const uint32_t mask = 0xffffffff;
+  const uint32_t warpLane = threadIdx.x % warpSize;
+  const uint32_t warpID = threadIdx.x / warpSize;
+  const uint32_t num_warp = blockDim.x / warpSize;
+  const data_size_t index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  double label_value = 0.0;
+  double weight_value = 0.0;
+  if (index < num_data) {
+    if (USE_WEIGHT) {
+      const double sample_weight = static_cast<double>(cuda_weights[index]);
+      label_value = static_cast<double>(cuda_labels[index]) * sample_weight;
+      weight_value = sample_weight;
+    } else {
+      label_value = static_cast<double>(cuda_labels[index]);
+    }
+  }
+  for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
+    label_value += __shfl_down_sync(mask, label_value, offset);
+  }
+  if (warpLane == 0) {
+    shared_buffer[warpID] = label_value;
+  }
+  __syncthreads();
+  if (warpID == 0) {
+    label_value = (warpLane < num_warp ? shared_buffer[warpLane] : 0.0);
+    for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
+      label_value += __shfl_down_sync(mask, label_value, offset);
+    }
+  }
+  __syncthreads();
+  if (USE_WEIGHT) {
+    for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
+      weight_value += __shfl_down_sync(mask, weight_value, offset);
+    }
+    if (warpLane == 0) {
+      shared_buffer[warpID] = weight_value;
+    }
+    __syncthreads();
+    if (warpID == 0) {
+      weight_value = (warpLane < num_warp ? shared_buffer[warpLane] : 0.0);
+      for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
+        weight_value += __shfl_down_sync(mask, weight_value, offset);
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    block_sums[blockIdx.x] = label_value;
+    if (USE_WEIGHT) {
+      block_sums[gridDim.x + blockIdx.x] = weight_value;
+    }
+  }
+}
+
+double CUDACrossEntropy::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
+  if (num_data_ <= 0) {
+    return 0.0;
+  }
+  const int num_blocks = (num_data_ + CALC_INIT_SCORE_BLOCK_SIZE_BINARY - 1) / CALC_INIT_SCORE_BLOCK_SIZE_BINARY;
+  CHECK_GE(cuda_init_block_sums_.Size(), 2 * static_cast<size_t>(num_blocks));
+  if (cuda_weights_ == nullptr) {
+    BoostFromScoreKernel_1_CrossEntropy<false><<<num_blocks, CALC_INIT_SCORE_BLOCK_SIZE_BINARY>>>(
+      cuda_label_, num_data_, cuda_init_block_sums_.RawData(), cuda_weights_);
+    BoostFromScoreKernel_Sum_BinaryLogloss<false><<<1, 1>>>(cuda_init_block_sums_.RawData(), num_blocks,
+                                                            cuda_boost_from_score_.RawData(),
+                                                            cuda_sum_weights_.RawData());
+  } else {
+    BoostFromScoreKernel_1_CrossEntropy<true><<<num_blocks, CALC_INIT_SCORE_BLOCK_SIZE_BINARY>>>(
+      cuda_label_, num_data_, cuda_init_block_sums_.RawData(), cuda_weights_);
+    BoostFromScoreKernel_Sum_BinaryLogloss<true><<<1, 1>>>(cuda_init_block_sums_.RawData(), num_blocks,
+                                                           cuda_boost_from_score_.RawData(),
+                                                           cuda_sum_weights_.RawData());
+  }
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (cuda_weights_ == nullptr) {
+    if (nccl_communicator_ == nullptr) {
+      BoostFromScoreKernel_2_BinaryLogloss<false><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), num_data_, 1.0);
+    } else {
+      NCCLAllReduce<double>(cuda_boost_from_score_.RawData(), cuda_boost_from_score_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
+      const data_size_t global_num_data = NCCLAllReduce<data_size_t>(num_data_, ncclInt32, ncclSum, nccl_communicator_);
+      BoostFromScoreKernel_2_BinaryLogloss<false><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), global_num_data, 1.0);
+    }
+  } else {
+    if (nccl_communicator_ == nullptr) {
+      BoostFromScoreKernel_2_BinaryLogloss<true><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), num_data_, 1.0);
+    } else {
+      NCCLAllReduce<double>(cuda_boost_from_score_.RawData(), cuda_boost_from_score_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
+      NCCLAllReduce<double>(cuda_sum_weights_.RawData(), cuda_sum_weights_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
+      BoostFromScoreKernel_2_BinaryLogloss<true><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), num_data_, 1.0);
+    }
+  }
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  double boost_from_score = 0.0;
+  CopyFromCUDADeviceToHost<double>(&boost_from_score, cuda_boost_from_score_.RawData(), 1, __FILE__, __LINE__);
+  double pavg = 0.0;
+  CopyFromCUDADeviceToHost<double>(&pavg, cuda_sum_weights_.RawData(), 1, __FILE__, __LINE__);
+  Log::Info("[%s:%s]: pavg = %f -> initscore = %f", GetName(), __func__, pavg, boost_from_score);
+  return boost_from_score;
+}
+
+__device__ __forceinline__ void CrossEntropyGradHessCUDA(
+    const double score, const label_t label, double* out_g, double* out_h) {
+  if (score > -37.0) {
+    const double exp_tmp = exp(-score);
+    const double denom = 1.0 + exp_tmp;
+    *out_g = (static_cast<double>(1.0f - label) - static_cast<double>(label) * exp_tmp) / denom;
+    *out_h = exp_tmp / (denom * denom);
+  } else {
+    const double exp_tmp = exp(score);
+    *out_g = exp_tmp - static_cast<double>(label);
+    *out_h = exp_tmp;
+  }
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsKernel_CrossEntropy(
+    const double* cuda_scores, const label_t* cuda_labels,
+    const label_t* cuda_weights, const data_size_t num_data,
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+  PdlLaunchDependents();
+  const data_size_t data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (data_index < num_data) {
+    double g = 0.0;
+    double h = 0.0;
+    CrossEntropyGradHessCUDA(cuda_scores[data_index], cuda_labels[data_index], &g, &h);
+    if (USE_WEIGHT) {
+      const double w = static_cast<double>(cuda_weights[data_index]);
+      g *= w;
+      h *= w;
+    }
+    cuda_out_gradients[data_index] = static_cast<score_t>(g);
+    cuda_out_hessians[data_index] = static_cast<score_t>(h);
+  }
+}
+
+template <bool USE_WEIGHT>
+__global__ void GetGradientsChunk256Kernel_CrossEntropy(
+    const double* cuda_scores, const label_t* cuda_labels,
+    const label_t* cuda_weights, const data_size_t num_data,
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians,
+    score_t* out_grad_min, score_t* out_grad_max,
+    score_t* out_hess_min, score_t* out_hess_max) {
+  PdlLaunchDependents();
+  constexpr int kThreads = 256;
+  constexpr int kRowsPerThread = GET_GRADIENTS_BLOCK_SIZE_BINARY / kThreads;  // 4
+  constexpr int kNumWarps = kThreads / WARPSIZE;  // 8
+  const int chunk = static_cast<int>(blockIdx.x);
+  const data_size_t chunk_start = static_cast<data_size_t>(chunk) * GET_GRADIENTS_BLOCK_SIZE_BINARY;
+  const bool full_chunk = chunk_start + GET_GRADIENTS_BLOCK_SIZE_BINARY <= num_data;
+  score_t g_min = kMaxScore;
+  score_t g_max = kMinScore;
+  score_t h_min = kMaxScore;
+  score_t h_max = kMinScore;
+  for (int k = 0; k < kRowsPerThread; ++k) {
+    const data_size_t data_index = chunk_start + static_cast<data_size_t>(k * kThreads + threadIdx.x);
+    if (full_chunk || data_index < num_data) {
+      double g = 0.0;
+      double h = 0.0;
+      CrossEntropyGradHessCUDA(cuda_scores[data_index], cuda_labels[data_index], &g, &h);
+      if (USE_WEIGHT) {
+        const double w = static_cast<double>(cuda_weights[data_index]);
+        g *= w;
+        h *= w;
+      }
+      const score_t grad_val = static_cast<score_t>(g);
+      const score_t hess_val = static_cast<score_t>(h);
+      cuda_out_gradients[data_index] = grad_val;
+      cuda_out_hessians[data_index] = hess_val;
+      g_min = SelectMin(g_min, grad_val);
+      g_max = SelectMax(g_max, grad_val);
+      h_min = SelectMin(h_min, hess_val);
+      h_max = SelectMax(h_max, hess_val);
+    }
+  }
+  __shared__ score_t s_gmin[kNumWarps];
+  __shared__ score_t s_gmax[kNumWarps];
+  __shared__ score_t s_hmin[kNumWarps];
+  __shared__ score_t s_hmax[kNumWarps];
+  const uint32_t lane = threadIdx.x % WARPSIZE;
+  const uint32_t warp_id = threadIdx.x / WARPSIZE;
+  g_min = ShuffleReduceMinWarp<score_t>(g_min, WARPSIZE);
+  g_max = ShuffleReduceMaxWarp<score_t>(g_max, WARPSIZE);
+  h_min = ShuffleReduceMinWarp<score_t>(h_min, WARPSIZE);
+  h_max = ShuffleReduceMaxWarp<score_t>(h_max, WARPSIZE);
+  if (lane == 0) {
+    s_gmin[warp_id] = g_min;
+    s_gmax[warp_id] = g_max;
+    s_hmin[warp_id] = h_min;
+    s_hmax[warp_id] = h_max;
+  }
+  __syncthreads();
+  if (warp_id == 0) {
+    g_min = lane < kNumWarps ? s_gmin[lane] : s_gmin[0];
+    g_max = lane < kNumWarps ? s_gmax[lane] : s_gmax[0];
+    h_min = lane < kNumWarps ? s_hmin[lane] : s_hmin[0];
+    h_max = lane < kNumWarps ? s_hmax[lane] : s_hmax[0];
+    for (int offset = kNumWarps / 2; offset > 0; offset >>= 1) {
+      const score_t og_min = __shfl_down_sync(0xffffffff, g_min, offset);
+      const score_t og_max = __shfl_down_sync(0xffffffff, g_max, offset);
+      const score_t oh_min = __shfl_down_sync(0xffffffff, h_min, offset);
+      const score_t oh_max = __shfl_down_sync(0xffffffff, h_max, offset);
+      g_min = SelectMin(g_min, og_min);
+      g_max = SelectMax(g_max, og_max);
+      h_min = SelectMin(h_min, oh_min);
+      h_max = SelectMax(h_max, oh_max);
+    }
+    if (lane == 0) {
+      out_grad_min[chunk] = g_min;
+      out_grad_max[chunk] = g_max;
+      out_hess_min[chunk] = h_min;
+      out_hess_max[chunk] = h_max;
+    }
+  }
+}
+
+void CUDACrossEntropy::LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const {
+  if (num_data_ <= 0) {
+    return;
+  }
+  const int num_blocks = (num_data_ + GET_GRADIENTS_BLOCK_SIZE_BINARY - 1) / GET_GRADIENTS_BLOCK_SIZE_BINARY;
+  const bool fuse_minmax = FalcataPlan::Get().grad_minmax_fuse && FalcataPlan::Get().quant_training;
+  if (fuse_minmax) {
+    score_t* mm = PreparePrecomputedGradMinMax(gradients, hessians, num_data_, num_blocks, 1);
+    score_t* g_min = mm;
+    score_t* g_max = mm + num_blocks;
+    score_t* h_min = mm + 2 * num_blocks;
+    score_t* h_max = mm + 3 * num_blocks;
+    constexpr int kChunk256Threads = 256;
+    if (cuda_weights_ == nullptr) {
+      GetGradientsChunk256Kernel_CrossEntropy<false><<<num_blocks, kChunk256Threads>>>(
+        scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
+    } else {
+      GetGradientsChunk256Kernel_CrossEntropy<true><<<num_blocks, kChunk256Threads>>>(
+        scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
+    }
+    return;
+  }
+  if (cuda_weights_ == nullptr) {
+    GetGradientsKernel_CrossEntropy<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
+      scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians);
+  } else {
+    GetGradientsKernel_CrossEntropy<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
+      scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians);
+  }
+}
+
+const double* CUDACrossEntropy::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (num_data <= 0) {
+    return output;
+  }
+  const int num_blocks = (num_data + GET_GRADIENTS_BLOCK_SIZE_BINARY - 1) / GET_GRADIENTS_BLOCK_SIZE_BINARY;
+  ConvertOutputCUDAKernel_BinaryLogloss<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(1.0, num_data, input, output);
+  return output;
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA
