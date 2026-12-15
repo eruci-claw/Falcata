@@ -2860,11 +2860,17 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseDirectInner(
   }
 }
 
-template <int N, bool PREFETCH, class PACK, typename BIN_TYPE>
+__device__ __forceinline__ uint64_t UnpackQuantGH32To64(const int32_t gh32) {
+  return (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(gh32 >> 16))) << 32) |
+         static_cast<uint64_t>(static_cast<uint16_t>(gh32 & 0x0000ffff));
+}
+
+template <int N, bool PREFETCH, class PACK, typename BIN_TYPE, bool USE_64BIT_SMEM = false>
 __device__ __forceinline__ void ConstructRowBatch(
     const data_size_t (&idx)[N], const int32_t* cuda_gradients_and_hessians,
     const int32_t* leaf_gh_cur, const data_size_t gh_step,
-    const BIN_TYPE* data_ptr, const int row_stride, const typename PACK::Cursor& pack_cursor, int32_t* shared_hist_ptr,
+    const BIN_TYPE* data_ptr, const int row_stride, const typename PACK::Cursor& pack_cursor,
+    typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type* shared_hist_ptr,
     const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
   int32_t g[N];
   uint32_t bins[N];
@@ -2882,15 +2888,23 @@ __device__ __forceinline__ void ConstructRowBatch(
 #pragma unroll
   for (int j = 0; j < N; ++j) bins[j] = PACK::ExtractAt(data_ptr + static_cast<size_t>(idx[j]) * row_stride, pack_cursor);
 #pragma unroll
-  for (int j = 0; j < N; ++j) atomicAdd_block(shared_hist_ptr + bins[j], g[j]);
+  for (int j = 0; j < N; ++j) {
+    if constexpr (USE_64BIT_SMEM) {
+      atomicAdd_block(reinterpret_cast<unsigned long long*>(shared_hist_ptr + bins[j]),
+                      static_cast<unsigned long long>(UnpackQuantGH32To64(g[j])));
+    } else {
+      atomicAdd_block(shared_hist_ptr + bins[j], g[j]);
+    }
+  }
 }
 
-template <int N, bool PREFETCH, class PACK, typename BIN_TYPE>
+template <int N, bool PREFETCH, class PACK, typename BIN_TYPE, bool USE_64BIT_SMEM = false>
 __device__ __forceinline__ void ConstructRowBatch2(
     const data_size_t (&idx)[N], const int32_t* gh_base, const bool packed_gh, const data_size_t gh_pos,
     const data_size_t gh_step, const BIN_TYPE* data_ptr,
     const int row_stride, const typename PACK::Cursor& pack_cursor, const typename PACK::Cursor& pack_cursor2,
-    int32_t* shared_hist_ptr, int32_t* shared_hist_ptr2,
+    typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type* shared_hist_ptr,
+    typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type* shared_hist_ptr2,
     const data_size_t* next_src = nullptr, const data_size_t next_step = 0, data_size_t* next_idx = nullptr) {
   // one gradient pointer with a selected offset, as ConstructPairRowBatch: gh_base is the gradient buffer read at the
   // row indices, or (cuda_plan key partition_pack_gh, packed_gh) the leaf's gradients in partition order
@@ -2910,15 +2924,21 @@ __device__ __forceinline__ void ConstructRowBatch2(
   }
 #pragma unroll
   for (int j = 0; j < N; ++j) {
-    atomicAdd_block(shared_hist_ptr + b1[j], g[j]);
-    atomicAdd_block(shared_hist_ptr2 + b2[j], g[j]);
+    if constexpr (USE_64BIT_SMEM) {
+      const unsigned long long gh64 = static_cast<unsigned long long>(UnpackQuantGH32To64(g[j]));
+      atomicAdd_block(reinterpret_cast<unsigned long long*>(shared_hist_ptr + b1[j]), gh64);
+      atomicAdd_block(reinterpret_cast<unsigned long long*>(shared_hist_ptr2 + b2[j]), gh64);
+    } else {
+      atomicAdd_block(shared_hist_ptr + b1[j], g[j]);
+      atomicAdd_block(shared_hist_ptr2 + b2[j], g[j]);
+    }
   }
 }
 
-template <typename BIN_TYPE, bool USE_16BIT_HIST, class PACK = PackRaw8>
+template <typename BIN_TYPE, bool USE_16BIT_HIST, class PACK = PackRaw8, bool USE_64BIT_SMEM = false>
 __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
   const CUDALeafSplitsStruct* smaller_leaf_splits,
-  int32_t* shared_hist_packed,
+  typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type* shared_hist_packed,
   const int32_t* cuda_gradients_and_hessians,
   const BIN_TYPE* data,
   const uint32_t* column_hist_offsets,
@@ -2932,7 +2952,9 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
   const bool row_batch = false,
   const data_size_t min_rows_per_thread = 0,
   const int block_y = -1,
-  const int dense_row_stride = 0) {
+  const int dense_row_stride = 0,
+  const bool grad_only = false) {
+  using SMEM_T = typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type;
   const data_size_t num_data_in_smaller_leaf = smaller_leaf_splits->num_data_in_leaf;
   // min_rows_per_thread (cuda_plan key dense_level_row_blocks; 0 = off): as level_row_blocks in the pair-joint
   // body, a small leaf of a many-pair level fills a few whole blocks instead of a few rows in every block row
@@ -2993,7 +3015,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
     // and prefetches the next 8 row indices meanwhile. Same rows, same atomics: bit-identical.
     if (use1) {
       const typename PACK::Cursor pack_cursor = PACK::Prepare(threadIdx.x);
-      int32_t* shared_hist_ptr = shared_hist_packed + column_hist_offsets[column_index];
+      SMEM_T* shared_hist_ptr = shared_hist_packed + column_hist_offsets[column_index];
       const data_size_t by = static_cast<data_size_t>(blockDim.y);
       data_size_t i = 0;
       if (i + 8 <= num_iteration_this) {
@@ -3006,7 +3028,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
           const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 8 * by : 0);
           const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
           data_size_t next_idx[8];
-          ConstructRowBatch<8, true, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+          ConstructRowBatch<8, true, PACK, BIN_TYPE, USE_64BIT_SMEM>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
                                            pack_cursor, shared_hist_ptr, next_src, has_next ? by : 0, next_idx);
 #pragma unroll
           for (int j = 0; j < 8; ++j) idx[j] = next_idx[j];
@@ -3018,7 +3040,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
 #pragma unroll
         for (int j = 0; j < 4; ++j) idx[j] = __ldg(data_indices_ref_this_block + inner_data_index + j * by);
         const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
-        ConstructRowBatch<4, false, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+        ConstructRowBatch<4, false, PACK, BIN_TYPE, USE_64BIT_SMEM>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
                                           pack_cursor, shared_hist_ptr);
         inner_data_index += 4 * by;
         i += 4;
@@ -3026,7 +3048,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {data_indices_ref_this_block[inner_data_index]};
         const int32_t* leaf_gh_cur = leaf_gh_this_block != nullptr ? leaf_gh_this_block + inner_data_index : nullptr;
-        ConstructRowBatch<1, false, PACK>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
+        ConstructRowBatch<1, false, PACK, BIN_TYPE, USE_64BIT_SMEM>(idx, cuda_gradients_and_hessians, leaf_gh_cur, by, data_ptr, row_stride,
                                           pack_cursor, shared_hist_ptr);
         inner_data_index += by;
       }
@@ -3036,9 +3058,9 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
     // the row loop; a per-row table lookup runs from thread-local memory)
     const typename PACK::Cursor pack_cursor = PACK::Prepare(use1 ? threadIdx.x : col2_local);
     const typename PACK::Cursor pack_cursor2 = PACK::Prepare(use2 ? col2_local : threadIdx.x);
-    int32_t* shared_hist_ptr = shared_hist_packed +
+    SMEM_T* shared_hist_ptr = shared_hist_packed +
       (column_hist_offsets[use1 ? column_index : column_index2]);
-    int32_t* shared_hist_ptr2 = shared_hist_packed +
+    SMEM_T* shared_hist_ptr2 = shared_hist_packed +
       (column_hist_offsets[use2 ? column_index2 : column_index]);
     if (row_batch && use1 && use2 && is_feature_used_bytree == nullptr) {
       // Wide partitions with both columns active: batch 4 rows at a time and prefetch
@@ -3057,7 +3079,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
           const bool has_next = i + 8 <= num_iteration_this;
           const data_size_t* next_src = data_indices_ref_this_block + inner_data_index + (has_next ? 4 * by : 0);
           data_size_t next_idx[4];
-          ConstructRowBatch2<4, true, PACK>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
+          ConstructRowBatch2<4, true, PACK, BIN_TYPE, USE_64BIT_SMEM>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
                                             pack_cursor, pack_cursor2, shared_hist_ptr, shared_hist_ptr2,
                                             next_src, has_next ? by : 0, next_idx);
 #pragma unroll
@@ -3067,7 +3089,7 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       }
       for (; i < num_iteration_this; ++i) {
         const data_size_t idx[1] = {__ldg(data_indices_ref_this_block + inner_data_index)};
-        ConstructRowBatch2<1, false, PACK>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
+        ConstructRowBatch2<1, false, PACK, BIN_TYPE, USE_64BIT_SMEM>(idx, gh_base, packed_gh, inner_data_index, by, data_ptr, row_stride,
                                            pack_cursor, pack_cursor2, shared_hist_ptr, shared_hist_ptr2);
         inner_data_index += by;
       }
@@ -3077,13 +3099,25 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
         const int32_t grad_and_hess = leaf_gh_this_block != nullptr ?
           __ldg(leaf_gh_this_block + inner_data_index) : cuda_gradients_and_hessians[data_index];
         const BIN_TYPE* row_base = data_ptr + static_cast<size_t>(data_index) * row_stride;
-        if (use1) {
-          const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);
-          atomicAdd_block(shared_hist_ptr + bin, grad_and_hess);
-        }
-        if (use2) {
-          const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor2);
-          atomicAdd_block(shared_hist_ptr2 + bin, grad_and_hess);
+        if constexpr (USE_64BIT_SMEM) {
+          const unsigned long long gh64 = static_cast<unsigned long long>(UnpackQuantGH32To64(grad_and_hess));
+          if (use1) {
+            const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);
+            atomicAdd_block(reinterpret_cast<unsigned long long*>(shared_hist_ptr + bin), gh64);
+          }
+          if (use2) {
+            const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor2);
+            atomicAdd_block(reinterpret_cast<unsigned long long*>(shared_hist_ptr2 + bin), gh64);
+          }
+        } else {
+          if (use1) {
+            const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor);
+            atomicAdd_block(shared_hist_ptr + bin, grad_and_hess);
+          }
+          if (use2) {
+            const uint32_t bin = PACK::ExtractAt(row_base, pack_cursor2);
+            atomicAdd_block(shared_hist_ptr2 + bin, grad_and_hess);
+          }
         }
         inner_data_index += blockDim.y;
       }
@@ -3096,9 +3130,22 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       if (bin_used != nullptr && !bin_used[partition_hist_start + i]) {
         continue;
       }
-      const int32_t packed_grad_hess = shared_hist_packed[i];
-      if (packed_grad_hess == 0) continue;  // adding zero is a no-op
-      atomicAdd(feature_histogram_ptr + i, packed_grad_hess);
+      if constexpr (USE_64BIT_SMEM) {
+        const uint64_t val64 = shared_hist_packed[i];
+        if (val64 == 0) continue;
+        const int32_t packed32 = static_cast<int32_t>(
+            (static_cast<uint32_t>(val64 >> 32) << 16) | (grad_only ? 0u : static_cast<uint32_t>(val64 & 0x0000ffffu)));
+        if (packed32 == 0) continue;
+        atomicAdd(feature_histogram_ptr + i, packed32);
+      } else {
+        const int32_t packed_grad_hess = shared_hist_packed[i];
+        if (packed_grad_hess == 0) continue;  // adding zero is a no-op
+        const int32_t out32 = grad_only
+            ? static_cast<int32_t>(static_cast<uint32_t>(packed_grad_hess) & 0xffff0000u)
+            : packed_grad_hess;
+        if (out32 == 0) continue;
+        atomicAdd(feature_histogram_ptr + i, out32);
+      }
     }
   } else {
     atomic_add_long_t* feature_histogram_ptr = reinterpret_cast<atomic_add_long_t*>(smaller_leaf_splits->hist_in_leaf) + partition_hist_start;
@@ -3106,15 +3153,25 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseInner(
       if (bin_used != nullptr && !bin_used[partition_hist_start + i]) {
         continue;
       }
-      const int32_t packed_grad_hess = shared_hist_packed[i];
-      if (packed_grad_hess == 0) continue;  // adding zero is a no-op
-      const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) | (static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
-      atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      if constexpr (USE_64BIT_SMEM) {
+        const uint64_t val64 = shared_hist_packed[i];
+        if (val64 == 0) continue;
+        const uint64_t out64 = grad_only ? (val64 & 0xffffffff00000000ULL) : val64;
+        if (out64 == 0) continue;
+        atomicAdd(feature_histogram_ptr + i, static_cast<atomic_add_long_t>(out64));
+      } else {
+        const int32_t packed_grad_hess = shared_hist_packed[i];
+        if (packed_grad_hess == 0) continue;  // adding zero is a no-op
+        const int64_t packed_grad_hess_int64 = (static_cast<int64_t>(static_cast<int16_t>(packed_grad_hess >> 16)) << 32) |
+            (grad_only ? 0LL : static_cast<int64_t>(packed_grad_hess & 0x0000ffff));
+        if (packed_grad_hess_int64 == 0) continue;
+        atomicAdd(feature_histogram_ptr + i, (atomic_add_long_t)(packed_grad_hess_int64));
+      }
     }
   }
 }
 
-template <typename BIN_TYPE, bool USE_16BIT_HIST, class PACK = PackRaw8>
+template <typename BIN_TYPE, bool USE_16BIT_HIST, class PACK = PackRaw8, bool USE_64BIT_SMEM = false>
 __global__ void CUDAConstructDiscretizedHistogramDenseKernel(
   const CUDALeafSplitsStruct* smaller_leaf_splits,
   const int32_t* cuda_gradients_and_hessians,
@@ -3124,15 +3181,16 @@ __global__ void CUDAConstructDiscretizedHistogramDenseKernel(
   const int* feature_partition_column_index_offsets,
   const int* packed_partition_byte_offsets,
   const data_size_t num_data,
-  const int dense_row_stride = 0) {
-  // packed grad<<16|hess slots; dynamic shared memory sized at launch
-  // (<= 48 KB default limit for standard/2x partitions, opt-in via QuantDenseDynSmem for > 48 KB).
-  extern __shared__ int32_t shared_hist_packed[];
-  ConstructDiscretizedHistogramDenseInner<BIN_TYPE, USE_16BIT_HIST, PACK>(
-    smaller_leaf_splits, shared_hist_packed, cuda_gradients_and_hessians, data,
+  const int dense_row_stride = 0,
+  const bool grad_only = false) {
+  // packed grad<<16|hess (32-bit) or grad<<32|hess (64-bit) slots; dynamic shared memory sized at launch.
+  extern __shared__ __align__(8) unsigned char shared_hist_raw[];
+  using SMEM_T = typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type;
+  ConstructDiscretizedHistogramDenseInner<BIN_TYPE, USE_16BIT_HIST, PACK, USE_64BIT_SMEM>(
+    smaller_leaf_splits, reinterpret_cast<SMEM_T*>(shared_hist_raw), cuda_gradients_and_hessians, data,
     column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
     packed_partition_byte_offsets,
-    num_data, static_cast<int>(gridDim.y * blockDim.y), nullptr, nullptr, false, 0, -1, dense_row_stride);
+    num_data, static_cast<int>(gridDim.y * blockDim.y), nullptr, nullptr, false, 0, -1, dense_row_stride, grad_only);
 }
 
 // the register-budget anchor's bit width (see CUDAConstructDiscretizedHistogramDenseBatchedKernel; never evaluated)
@@ -3141,9 +3199,9 @@ __device__ __forceinline__ uint8_t DeviceLevelAnchorHistBits(const data_size_t n
   return max_stat_per_bin < 256 ? 8 : (max_stat_per_bin < 65536 ? 16 : 32);
 }
 
-template <typename BIN_TYPE, class PACK = PackRaw8, bool DL = false>
+template <typename BIN_TYPE, class PACK = PackRaw8, bool DL = false, bool USE_64BIT_SMEM = false>
 __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
-  int32_t* shared_hist_packed,
+  typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type* shared_hist_packed,
   const CUDAHybridPairDescriptor* pair_descs,
   const int32_t* cuda_gradients_and_hessians,
   const BIN_TYPE* data,
@@ -3160,7 +3218,8 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
   const data_size_t host_min_rows_per_thread,
   const DenseBlockPrefix block_prefix,
   const CUDADeviceLevelState* dls,
-  const int dense_row_stride) {
+  const int dense_row_stride,
+  const bool grad_only = false) {
   PdlLaunchDependents();  // cuda_plan key pdl_level_chain: the next level-chain kernel may get resident
   if constexpr (DL) {
     // cuda_plan key device_levels: the level's block map, grid y and rows-per-thread floor from the device
@@ -3179,13 +3238,14 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
     // (one counter per launch column: every column of a block row is its own block)
     int* claim = gridDim.x <= kDeviceLevelClaimColumns ?
       const_cast<CUDADeviceLevelState*>(dls)->construct_next_block + blockIdx.x : nullptr;
+    int32_t* shared_vb_slot = reinterpret_cast<int32_t*>(shared_hist_packed);
     for (int k = 0;; ++k) {
       if (threadIdx.x == 0 && threadIdx.y == 0) {
-        shared_hist_packed[0] = claim != nullptr ? atomicAdd(claim, 1) :
+        shared_vb_slot[0] = claim != nullptr ? atomicAdd(claim, 1) :
           static_cast<int>(blockIdx.y) + k * static_cast<int>(gridDim.y);
       }
       __syncthreads();
-      const int vb = shared_hist_packed[0];
+      const int vb = shared_vb_slot[0];
       __syncthreads();
       if (vb >= total) {
         break;
@@ -3194,17 +3254,17 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
       const int block_y = vb - dls->construct_block_start[pair];
       const CUDAHybridPairDescriptor* desc = pair_descs + pair;
       if (desc->smaller_num_bits <= 16) {
-        ConstructDiscretizedHistogramDenseInner<BIN_TYPE, true, PACK>(
+        ConstructDiscretizedHistogramDenseInner<BIN_TYPE, true, PACK, USE_64BIT_SMEM>(
           desc->smaller_struct, shared_hist_packed, cuda_gradients_and_hessians, data,
           column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
           packed_partition_byte_offsets,
-          num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride);
+          num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride, grad_only);
       } else {
-        ConstructDiscretizedHistogramDenseInner<BIN_TYPE, false, PACK>(
+        ConstructDiscretizedHistogramDenseInner<BIN_TYPE, false, PACK, USE_64BIT_SMEM>(
           desc->smaller_struct, shared_hist_packed, cuda_gradients_and_hessians, data,
           column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
           packed_partition_byte_offsets,
-          num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride);
+          num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride, grad_only);
       }
       __syncthreads();  // the next mapped block row reuses the shared table
     }
@@ -3242,16 +3302,6 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
   // grid's overflow guard bounds (the host's value)
   data_size_t min_rows_per_thread = host_min_rows_per_thread;
   if (dls != nullptr) {
-    // Never taken (a device level launches the DL instantiation above). A register-budget anchor: this branch and
-    // the bit-width select below have the shape of the row-grouping replica the removed graph loop evaluated here,
-    // and keep ptxas at the register budgets it compiled the kernel to before (PackRaw8 at 8 bits: 56 registers on
-    // sm_120), under which it issues the row batch's eight bin loads before their shared atomics. Without them the
-    // kernel compiled to 46 registers with the loads interleaved, and the root construct of epsilon-fixedpoint
-    // measured 3.3% slower (P3, nsys). The values are nonsense by design: it reads construct_block_start[i] as a
-    // row count, num_leaves as a bin count and other state fields as formula constants, only so the code has the
-    // old path's shape and register pressure. Do not "fix" it: what it preserves is the 56-register budget, nothing
-    // it computes is ever used. Same results either way; check the registers (cuobjdump --dump-resource-usage) and
-    // the root construct's time before changing or removing it.
     data_size_t max_num_data = 0;
     const int num_pairs = dls->live_pairs;
     for (int i = 0; i < num_pairs; ++i) {
@@ -3271,21 +3321,21 @@ __device__ __forceinline__ void ConstructDiscretizedHistogramDenseBatchedBody(
   const uint8_t smaller_num_bits = dls != nullptr ?
     DeviceLevelAnchorHistBits(num_data_smaller, dls->num_leaves) : desc->smaller_num_bits;
   if (smaller_num_bits <= 16) {
-    ConstructDiscretizedHistogramDenseInner<BIN_TYPE, true, PACK>(
+    ConstructDiscretizedHistogramDenseInner<BIN_TYPE, true, PACK, USE_64BIT_SMEM>(
       smaller_struct, shared_hist_packed, cuda_gradients_and_hessians, data,
       column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
       packed_partition_byte_offsets,
-      num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride);
+      num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride, grad_only);
   } else {
-    ConstructDiscretizedHistogramDenseInner<BIN_TYPE, false, PACK>(
+    ConstructDiscretizedHistogramDenseInner<BIN_TYPE, false, PACK, USE_64BIT_SMEM>(
       smaller_struct, shared_hist_packed, cuda_gradients_and_hessians, data,
       column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
       packed_partition_byte_offsets,
-      num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride);
+      num_data, dim_y, is_feature_used_bytree, bin_used, row_batch, min_rows_per_thread, block_y, dense_row_stride, grad_only);
   }
 }
 
-template <typename BIN_TYPE, class PACK = PackRaw8, bool DL = false>
+template <typename BIN_TYPE, class PACK = PackRaw8, bool DL = false, bool USE_64BIT_SMEM = false>
 __global__ void CUDAConstructDiscretizedHistogramDenseBatchedKernel(
   const CUDAHybridPairDescriptor* pair_descs,
   const int32_t* cuda_gradients_and_hessians,
@@ -3303,18 +3353,19 @@ __global__ void CUDAConstructDiscretizedHistogramDenseBatchedKernel(
   const data_size_t host_min_rows_per_thread,
   const DenseBlockPrefix block_prefix,
   const CUDADeviceLevelState* dls,
-  const int dense_row_stride = 0) {
-  // packed grad<<16|hess slots; dynamic shared memory sized at launch ((quant_hist_slots / 2) * 4 B <= 48 KB).
-  extern __shared__ int32_t shared_hist_packed[];
-  ConstructDiscretizedHistogramDenseBatchedBody<BIN_TYPE, PACK, DL>(
-    shared_hist_packed, pair_descs, cuda_gradients_and_hessians, data,
+  const int dense_row_stride = 0,
+  const bool grad_only = false) {
+  extern __shared__ __align__(8) unsigned char shared_hist_raw[];
+  using SMEM_T = typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type;
+  ConstructDiscretizedHistogramDenseBatchedBody<BIN_TYPE, PACK, DL, USE_64BIT_SMEM>(
+    reinterpret_cast<SMEM_T*>(shared_hist_raw), pair_descs, cuda_gradients_and_hessians, data,
     column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
     packed_partition_byte_offsets, num_data, is_feature_used_bytree, bin_used,
     min_data_in_leaf, min_sum_hessian_in_leaf, row_batch, host_min_rows_per_thread, block_prefix, dls,
-    dense_row_stride);
+    dense_row_stride, grad_only);
 }
 
-template <typename BIN_TYPE, class PACK = PackRaw8, bool DL = false>
+template <typename BIN_TYPE, class PACK = PackRaw8, bool DL = false, bool USE_64BIT_SMEM = false>
 __global__ void __launch_bounds__(2 * NUM_THREADS_PER_BLOCK)
 CUDAConstructDiscretizedHistogramDenseBatchedDynKernel(
   const CUDAHybridPairDescriptor* pair_descs,
@@ -3333,14 +3384,16 @@ CUDAConstructDiscretizedHistogramDenseBatchedDynKernel(
   const data_size_t host_min_rows_per_thread,
   const DenseBlockPrefix block_prefix,
   const CUDADeviceLevelState* dls,
-  const int dense_row_stride = 0) {
-  extern __shared__ int32_t shared_hist_packed[];
-  ConstructDiscretizedHistogramDenseBatchedBody<BIN_TYPE, PACK, DL>(
-    shared_hist_packed, pair_descs, cuda_gradients_and_hessians, data,
+  const int dense_row_stride = 0,
+  const bool grad_only = false) {
+  extern __shared__ __align__(8) unsigned char shared_hist_raw[];
+  using SMEM_T = typename std::conditional<USE_64BIT_SMEM, uint64_t, int32_t>::type;
+  ConstructDiscretizedHistogramDenseBatchedBody<BIN_TYPE, PACK, DL, USE_64BIT_SMEM>(
+    reinterpret_cast<SMEM_T*>(shared_hist_raw), pair_descs, cuda_gradients_and_hessians, data,
     column_hist_offsets, column_hist_offsets_full, feature_partition_column_index_offsets,
     packed_partition_byte_offsets, num_data, is_feature_used_bytree, bin_used,
     min_data_in_leaf, min_sum_hessian_in_leaf, row_batch, host_min_rows_per_thread, block_prefix, dls,
-    dense_row_stride);
+    dense_row_stride, grad_only);
 }
 
 template <int N, int TX, bool PREFETCH>
@@ -4356,20 +4409,40 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
     } else if (cuda_row_data_->dense_wide_hist_dynamic()) {
       // (dense_vec_narrow pads only a single partition; the dynamic table divides into >= 4)
       CHECK_EQ(cuda_row_data_->dense_row_stride(), 0);
-      auto* kernel = num_bits_in_histogram_bins <= 16
-        ? &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, true, PackRaw8>
-        : &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, false, PackRaw8>;
-      const size_t dyn_smem = QuantDenseDynSmem(reinterpret_cast<const void*>(kernel));
-      kernel<<<grid_dim, block_dim, dyn_smem, current_stream()>>>(
-        cuda_smaller_leaf_splits,
-        reinterpret_cast<const int32_t*>(cuda_gradients_),
-        RowMajorBin<BIN_TYPE>(),
-        cuda_row_data_->cuda_column_hist_offsets(),
-        cuda_row_data_->cuda_partition_hist_offsets(),
-        cuda_row_data_->cuda_feature_partition_column_index_offsets(),
-        nullptr,
-        num_data_,
-        0);
+      if (UseQuantShared64()) {
+        auto* kernel = num_bits_in_histogram_bins <= 16
+          ? &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, true, PackRaw8, true>
+          : &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, false, PackRaw8, true>;
+        const size_t smem64 = QuantShared64SmemBytes();
+        EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kernel), smem64);
+        kernel<<<grid_dim, block_dim, smem64, current_stream()>>>(
+          cuda_smaller_leaf_splits,
+          reinterpret_cast<const int32_t*>(cuda_gradients_),
+          RowMajorBin<BIN_TYPE>(),
+          cuda_row_data_->cuda_column_hist_offsets(),
+          cuda_row_data_->cuda_partition_hist_offsets(),
+          cuda_row_data_->cuda_feature_partition_column_index_offsets(),
+          nullptr,
+          num_data_,
+          0,
+          grad_only_plane_);
+      } else {
+        auto* kernel = num_bits_in_histogram_bins <= 16
+          ? &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, true, PackRaw8, false>
+          : &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, false, PackRaw8, false>;
+        const size_t dyn_smem = QuantDenseDynSmem(reinterpret_cast<const void*>(kernel));
+        kernel<<<grid_dim, block_dim, dyn_smem, current_stream()>>>(
+          cuda_smaller_leaf_splits,
+          reinterpret_cast<const int32_t*>(cuda_gradients_),
+          RowMajorBin<BIN_TYPE>(),
+          cuda_row_data_->cuda_column_hist_offsets(),
+          cuda_row_data_->cuda_partition_hist_offsets(),
+          cuda_row_data_->cuda_feature_partition_column_index_offsets(),
+          nullptr,
+          num_data_,
+          0,
+          grad_only_plane_);
+      }
       CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
     } else {
       const size_t quant_smem_bytes =
@@ -4395,6 +4468,45 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
             cuda_row_data_->cuda_partition_hist_offsets(),
             num_data_);
         }
+      } else if (UseQuantShared64()) {
+        const size_t smem64 = QuantShared64SmemBytes();
+        if (cuda_row_data_->is_4bit_packed()) {
+          if constexpr (std::is_same_v<BIN_TYPE, uint8_t>) {
+            auto* kernel = num_bits_in_histogram_bins <= 16
+              ? &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, true, PackNibble4, true>
+              : &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, false, PackNibble4, true>;
+            EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kernel), smem64);
+            kernel<<<grid_dim, block_dim, smem64, current_stream()>>>(
+              cuda_smaller_leaf_splits,
+              reinterpret_cast<const int32_t*>(cuda_gradients_),
+              RowMajorBin<BIN_TYPE>(),
+              cuda_row_data_->cuda_column_hist_offsets(),
+              cuda_row_data_->cuda_partition_hist_offsets(),
+              cuda_row_data_->cuda_feature_partition_column_index_offsets(),
+              cuda_row_data_->cuda_packed_partition_byte_offsets(),
+              num_data_,
+              0,
+              grad_only_plane_);
+          } else {
+            Log::Fatal("4-bit packed row data requires 8-bit bin type");
+          }
+        } else {
+          auto* kernel = num_bits_in_histogram_bins <= 16
+            ? &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, true, PackRaw8, true>
+            : &CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, false, PackRaw8, true>;
+          EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kernel), smem64);
+          kernel<<<grid_dim, block_dim, smem64, current_stream()>>>(
+            cuda_smaller_leaf_splits,
+            reinterpret_cast<const int32_t*>(cuda_gradients_),
+            RowMajorBin<BIN_TYPE>(),
+            cuda_row_data_->cuda_column_hist_offsets(),
+            cuda_row_data_->cuda_partition_hist_offsets(),
+            cuda_row_data_->cuda_feature_partition_column_index_offsets(),
+            nullptr,
+            num_data_,
+            cuda_row_data_->dense_row_stride(),
+            grad_only_plane_);
+        }
       } else {
         if (cuda_row_data_->is_4bit_packed()) {
           if constexpr (std::is_same_v<BIN_TYPE, uint8_t>) {
@@ -4407,7 +4519,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
                 cuda_row_data_->cuda_partition_hist_offsets(),
                 cuda_row_data_->cuda_feature_partition_column_index_offsets(),
                 cuda_row_data_->cuda_packed_partition_byte_offsets(),
-                num_data_);
+                num_data_,
+                0,
+                grad_only_plane_);
             } else {
               CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, false, PackNibble4><<<grid_dim, block_dim, quant_smem_bytes, current_stream()>>>(
                 cuda_smaller_leaf_splits,
@@ -4417,7 +4531,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
                 cuda_row_data_->cuda_partition_hist_offsets(),
                 cuda_row_data_->cuda_feature_partition_column_index_offsets(),
                 cuda_row_data_->cuda_packed_partition_byte_offsets(),
-                num_data_);
+                num_data_,
+                0,
+                grad_only_plane_);
             }
           } else {
             Log::Fatal("4-bit packed row data requires 8-bit bin type");
@@ -4432,7 +4548,8 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
             cuda_row_data_->cuda_feature_partition_column_index_offsets(),
             nullptr,
             num_data_,
-            cuda_row_data_->dense_row_stride());
+            cuda_row_data_->dense_row_stride(),
+            grad_only_plane_);
         } else {
           CUDAConstructDiscretizedHistogramDenseKernel<BIN_TYPE, false><<<grid_dim, block_dim, quant_smem_bytes, current_stream()>>>(
             cuda_smaller_leaf_splits,
@@ -4443,7 +4560,8 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernelInner2(
             cuda_row_data_->cuda_feature_partition_column_index_offsets(),
             nullptr,
             num_data_,
-            cuda_row_data_->dense_row_stride());
+            cuda_row_data_->dense_row_stride(),
+            grad_only_plane_);
         }
       }
     }
@@ -5756,32 +5874,34 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
   int grid_dim_y = 0;
   int block_dim_x = 0;
   int block_dim_y = 0;
+  const bool use_q64 = UseQuantShared64();
+  const int cap_bins = QuantSharedCapBins();
   CalcConstructHistogramBatchedKernelDim(&grid_dim_x, &grid_dim_y, &block_dim_x, &block_dim_y, max_num_data_in_smaller_leaf, num_pairs);
   if (use_compact_view_) {
     // Re-apply the quantized rows-per-block cap (65534 / bins) for the wider
-    // compact block_dim_y to prevent int16 shared-histogram partial overflow.
+    // compact block_dim_y to prevent int16 shared-histogram partial overflow (0 when 64-bit shared hist).
     {
       const int cc = std::max(1, max_num_compact_cols_per_partition_);
       block_dim_x = cc > NUM_THREADS_PER_BLOCK ? (cc + 1) / 2 : cc;
     }
     block_dim_y = std::max(1, BatchedConstructThreads() / block_dim_x);
-    block_dim_y = HybridQuantConstructBlockDimY(block_dim_y, num_grad_quant_bins_);
+    block_dim_y = HybridQuantConstructBlockDimY(block_dim_y, cap_bins);
     grid_dim_y = HybridBatchedConstructGridDimYQuant(
       max_num_data_in_smaller_leaf, num_pairs, block_dim_y, min_grid_dim_y_,
       BatchConstructMinRowsPerThread(), BatchConstructSaturationFloor(),
-      num_grad_quant_bins_);
+      cap_bins);
   }
   // cuda_plan key dense_vec_narrow: single-partition 8-bit quantized dense narrow data (<= 32 cols, <= 12288 bins,
   // no per-tree mask) uses a TX x {32,64} sub-warp block with aligned uint32 loads, unless this host level takes the
   // small-leaf direct kernel.
   const data_size_t small_leaf_rows =
     static_cast<data_size_t>(FalcataPlan::Get().quant_small_leaf_rows);
-  const bool quant_small_leaf = SmallLeafConstructEnabled() && small_leaf_rows > 0 &&
+  const bool quant_small_leaf = !grad_only_plane_ && SmallLeafConstructEnabled() && small_leaf_rows > 0 &&
     device_level_state_ == nullptr && max_num_data_in_smaller_leaf <= small_leaf_rows &&
     !(use_compact_view_ && code5_valid_);
   bool use_dense_narrow = false;
   if constexpr (std::is_same<BIN_TYPE, uint8_t>::value) {
-    if (!quant_small_leaf && level_smaller_num_data == nullptr && DenseVecNarrowEligible()) {
+    if (!grad_only_plane_ && !quant_small_leaf && level_smaller_num_data == nullptr && DenseVecNarrowEligible()) {
       const int narrow_by = DenseVecNarrowBlockY();
       const int narrow_gy = HybridBatchedConstructGridDimYQuant(
         max_num_data_in_smaller_leaf, num_pairs, narrow_by, min_grid_dim_y_,
@@ -6045,11 +6165,22 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
       CHECK(!cuda_row_data_->is_4bit_packed() && !compact_is_4bit_);
       CHECK_EQ(cuda_row_data_->dense_row_stride(), 0);
       CHECK_GT(cuda_row_data_->quant_hist_slots(), cuda_row_data_->shared_hist_size() * 2);
-      DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch (dense_wide_hist_96k)" : "unbatched (dense_wide_hist_96k)");
-      auto* kernel = dense_dls != nullptr
-        ? &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, true>
-        : &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, false>;
-      const size_t dyn_smem = QuantDenseDynSmem(reinterpret_cast<const void*>(kernel));
+      DiagConstructKernel(use_q64
+        ? (FalcataPlan::Get().row_batch ? "row_batch_smem64 (dense_wide_hist_96k)" : "unbatched_smem64 (dense_wide_hist_96k)")
+        : (FalcataPlan::Get().row_batch ? "row_batch (dense_wide_hist_96k)" : "unbatched (dense_wide_hist_96k)"));
+      auto* kernel = use_q64
+        ? (dense_dls != nullptr
+            ? &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, true, true>
+            : &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, false, true>)
+        : (dense_dls != nullptr
+            ? &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, true, false>
+            : &CUDAConstructDiscretizedHistogramDenseBatchedDynKernel<BIN_TYPE, PackRaw8, false, false>);
+      const size_t dyn_smem = use_q64
+        ? QuantShared64SmemBytes()
+        : QuantDenseDynSmem(reinterpret_cast<const void*>(kernel));
+      if (use_q64) {
+        EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kernel), dyn_smem);
+      }
       if (use_compact_view_) {
         if constexpr (std::is_same_v<BIN_TYPE, uint8_t>) {
           // cuda_plan key device_graph_indirect: as the compact launches below, a device
@@ -6060,7 +6191,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
             if (device_tree_graph_params_ != nullptr) {
               int bx = 0;
               int by = 0;
-              BucketDenseCompactBlockDim(num_grad_quant_bins_, &bx, &by);
+              BucketDenseCompactBlockDim(cap_bins, &bx, &by);
               launch_block_dim = dim3(bx, by);
             }
             CUDADeviceLevelConstructShape shape;
@@ -6084,7 +6215,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
               static_cast<data_size_t>(min_data_in_leaf_),
               min_sum_hessian_in_leaf_,
               FalcataPlan::Get().row_batch,
-              dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0);
+              dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0, grad_only_plane_);
             CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
           }
         } else {
@@ -6106,7 +6237,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
             static_cast<data_size_t>(min_data_in_leaf_),
             min_sum_hessian_in_leaf_,
             FalcataPlan::Get().row_batch,
-            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0);
+            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0, grad_only_plane_);
           CUDASUCCESS_OR_FATAL(cudaPeekAtLastError());
         }
       }
@@ -6121,7 +6252,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
     CHECK_LE(quant_smem_bytes, static_cast<size_t>(48 * 1024));
     if (use_compact_view_) {
       if constexpr (std::is_same_v<BIN_TYPE, uint8_t>) {
-      if (compact_is_4bit_ && compact_codec_ == PackCodecId::kNibble4 && FalcataPlan::Get().pair_hist &&
+      if (!grad_only_plane_ && !use_q64 && compact_is_4bit_ && compact_codec_ == PackCodecId::kNibble4 && FalcataPlan::Get().pair_hist &&
                  compact_pair_joint_max_ > 0 &&
                  compact_pair_joint_max_ * sizeof(int32_t) <= 48 * 1024 &&
                  level_smaller_num_data == nullptr &&
@@ -6389,7 +6520,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
           if (device_tree_graph_params_ != nullptr) {
             int bx = 0;
             int by = 0;
-            BucketDenseCompactBlockDim(num_grad_quant_bins_, &bx, &by);
+            BucketDenseCompactBlockDim(cap_bins, &bx, &by);
             launch_block_dim = dim3(bx, by);
           }
           // Match the block shape DeviceLevelPairsKernel mapped via DeviceLevelConstructShape.
@@ -6399,27 +6530,38 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
           CHECK_EQ(shape.block_x, static_cast<int>(launch_block_dim.x));
           CHECK_EQ(shape.block_y, static_cast<int>(launch_block_dim.y));
         }
+        const size_t launch_smem = use_q64 ? QuantShared64SmemBytes() : quant_smem_bytes;
         if (compact_is_4bit_) {
-          DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
+          DiagConstructKernel(use_q64
+            ? (FalcataPlan::Get().row_batch ? "row_batch_smem64" : "unbatched_smem64")
+            : (FalcataPlan::Get().row_batch ? "row_batch" : "unbatched"));
 #define FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PACKT) \
-          for (const DenseLaunchChunk& dense_chunk : dense_chunks) \
-          (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PACKT, true> : \
-                                  CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PACKT, false>) \
-            <<<dense_chunk.grid, launch_block_dim, quant_smem_bytes, cuda_stream_>>>( \
-            pair_descs + dense_chunk.pair_base, \
-            reinterpret_cast<const int32_t*>(cuda_gradients_), \
-            reinterpret_cast<const BIN_TYPE*>(NibbleViewData()), \
-            compact_column_hist_offsets_.RawData(), \
-            cuda_row_data_->cuda_partition_hist_offsets(), \
-            compact_feature_partition_column_index_offsets_.RawData(), \
-            compact_packed_partition_byte_offsets_.RawData(), \
-            num_data_, \
-            nullptr, \
-            nullptr, \
-            static_cast<data_size_t>(min_data_in_leaf_), \
-            min_sum_hessian_in_leaf_, \
-            FalcataPlan::Get().row_batch, \
-            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0)
+          do { \
+            auto* kfn = use_q64 \
+              ? (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PACKT, true, true> \
+                                      : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PACKT, false, true>) \
+              : (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PACKT, true, false> \
+                                      : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PACKT, false, false>); \
+            if (launch_smem > 48 * 1024) { \
+              EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kfn), launch_smem); \
+            } \
+            for (const DenseLaunchChunk& dense_chunk : dense_chunks) \
+              kfn<<<dense_chunk.grid, launch_block_dim, launch_smem, cuda_stream_>>>( \
+                pair_descs + dense_chunk.pair_base, \
+                reinterpret_cast<const int32_t*>(cuda_gradients_), \
+                reinterpret_cast<const BIN_TYPE*>(NibbleViewData()), \
+                compact_column_hist_offsets_.RawData(), \
+                cuda_row_data_->cuda_partition_hist_offsets(), \
+                compact_feature_partition_column_index_offsets_.RawData(), \
+                compact_packed_partition_byte_offsets_.RawData(), \
+                num_data_, \
+                nullptr, \
+                nullptr, \
+                static_cast<data_size_t>(min_data_in_leaf_), \
+                min_sum_hessian_in_leaf_, \
+                FalcataPlan::Get().row_batch, \
+                dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0, grad_only_plane_); \
+          } while (0)
           switch (compact_codec_) {
             case PackCodecId::kBit3x32:
               FALCATA_LAUNCH_BATCHED_COMPACT_QUANT(PackBit3x32);
@@ -6439,25 +6581,33 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
           }
 #undef FALCATA_LAUNCH_BATCHED_COMPACT_QUANT
         } else {
-          DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
+          DiagConstructKernel(use_q64
+            ? (FalcataPlan::Get().row_batch ? "row_batch_smem64" : "unbatched_smem64")
+            : (FalcataPlan::Get().row_batch ? "row_batch" : "unbatched"));
+          auto* kfn = use_q64
+            ? (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, true, true>
+                                    : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, false, true>)
+            : (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, true, false>
+                                    : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, false, false>);
+          if (launch_smem > 48 * 1024) {
+            EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kfn), launch_smem);
+          }
           for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
-          (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, true> :
-                                   CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, false>)
-            <<<dense_chunk.grid, launch_block_dim, quant_smem_bytes, cuda_stream_>>>(
-            pair_descs + dense_chunk.pair_base,
-            reinterpret_cast<const int32_t*>(cuda_gradients_),
-            reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),
-            compact_column_hist_offsets_.RawData(),
-            cuda_row_data_->cuda_partition_hist_offsets(),
-            compact_feature_partition_column_index_offsets_.RawData(),
-            nullptr,
-            num_data_,
-            nullptr,
-            nullptr,
-            static_cast<data_size_t>(min_data_in_leaf_),
-            min_sum_hessian_in_leaf_,
-            FalcataPlan::Get().row_batch,
-            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0);
+            kfn<<<dense_chunk.grid, launch_block_dim, launch_smem, cuda_stream_>>>(
+              pair_descs + dense_chunk.pair_base,
+              reinterpret_cast<const int32_t*>(cuda_gradients_),
+              reinterpret_cast<const BIN_TYPE*>(NibbleViewData()),
+              compact_column_hist_offsets_.RawData(),
+              cuda_row_data_->cuda_partition_hist_offsets(),
+              compact_feature_partition_column_index_offsets_.RawData(),
+              nullptr,
+              num_data_,
+              nullptr,
+              nullptr,
+              static_cast<data_size_t>(min_data_in_leaf_),
+              min_sum_hessian_in_leaf_,
+              FalcataPlan::Get().row_batch,
+              dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0, grad_only_plane_);
           }
         }
       }
@@ -6466,50 +6616,68 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedQuantInner0(
       }
     } else if (cuda_row_data_->is_4bit_packed()) {
       if constexpr (std::is_same_v<BIN_TYPE, uint8_t>) {
-        DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
+        const size_t launch_smem = use_q64 ? QuantShared64SmemBytes() : quant_smem_bytes;
+        DiagConstructKernel(use_q64
+          ? (FalcataPlan::Get().row_batch ? "row_batch_smem64" : "unbatched_smem64")
+          : (FalcataPlan::Get().row_batch ? "row_batch" : "unbatched"));
+        auto* kfn = use_q64
+          ? (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackNibble4, true, true>
+                                  : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackNibble4, false, true>)
+          : (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackNibble4, true, false>
+                                  : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackNibble4, false, false>);
+        if (launch_smem > 48 * 1024) {
+          EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kfn), launch_smem);
+        }
         for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
-        (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackNibble4, true> :
-                                 CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackNibble4, false>)
-          <<<dense_chunk.grid, block_dim, quant_smem_bytes, cuda_stream_>>>(
+          kfn<<<dense_chunk.grid, block_dim, launch_smem, cuda_stream_>>>(
+            pair_descs + dense_chunk.pair_base,
+            reinterpret_cast<const int32_t*>(cuda_gradients_),
+            RowMajorBin<BIN_TYPE>(),
+            cuda_row_data_->cuda_column_hist_offsets(),
+            cuda_row_data_->cuda_partition_hist_offsets(),
+            cuda_row_data_->cuda_feature_partition_column_index_offsets(),
+            cuda_row_data_->cuda_packed_partition_byte_offsets(),
+            num_data_,
+            any_feature_unused_bytree_ ? column_used_bytree_device() : nullptr,
+            any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
+            static_cast<data_size_t>(min_data_in_leaf_),
+            min_sum_hessian_in_leaf_,
+            FalcataPlan::Get().row_batch,
+            dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0, grad_only_plane_);
+        }
+      } else {
+        Log::Fatal("4-bit packed row data requires 8-bit bin type");
+      }
+    } else {
+      const size_t launch_smem = use_q64 ? QuantShared64SmemBytes() : quant_smem_bytes;
+      DiagConstructKernel(use_q64
+        ? (FalcataPlan::Get().row_batch ? "row_batch_smem64" : "unbatched_smem64")
+        : (FalcataPlan::Get().row_batch ? "row_batch" : "unbatched"));
+      auto* kfn = use_q64
+        ? (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, true, true>
+                                : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, false, true>)
+        : (dense_dls != nullptr ? &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, true, false>
+                                : &CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, false, false>);
+      if (launch_smem > 48 * 1024) {
+        EnsureKernelMaxDynamicSharedMemory(reinterpret_cast<const void*>(kfn), launch_smem);
+      }
+      for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
+        kfn<<<dense_chunk.grid, block_dim, launch_smem, cuda_stream_>>>(
           pair_descs + dense_chunk.pair_base,
           reinterpret_cast<const int32_t*>(cuda_gradients_),
           RowMajorBin<BIN_TYPE>(),
           cuda_row_data_->cuda_column_hist_offsets(),
           cuda_row_data_->cuda_partition_hist_offsets(),
           cuda_row_data_->cuda_feature_partition_column_index_offsets(),
-          cuda_row_data_->cuda_packed_partition_byte_offsets(),
+          nullptr,
           num_data_,
           any_feature_unused_bytree_ ? column_used_bytree_device() : nullptr,
           any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
           static_cast<data_size_t>(min_data_in_leaf_),
           min_sum_hessian_in_leaf_,
           FalcataPlan::Get().row_batch,
-          dense_min_rows_per_thread, dense_chunk.prefix, dense_dls, 0);
-        }
-      } else {
-        Log::Fatal("4-bit packed row data requires 8-bit bin type");
-      }
-    } else {
-      DiagConstructKernel(FalcataPlan::Get().row_batch ? "row_batch" : "unbatched");
-      for (const DenseLaunchChunk& dense_chunk : dense_chunks) {
-      (dense_dls != nullptr ? CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, true> :
-                               CUDAConstructDiscretizedHistogramDenseBatchedKernel<BIN_TYPE, PackRaw8, false>)
-        <<<dense_chunk.grid, block_dim, quant_smem_bytes, cuda_stream_>>>(
-        pair_descs + dense_chunk.pair_base,
-        reinterpret_cast<const int32_t*>(cuda_gradients_),
-        RowMajorBin<BIN_TYPE>(),
-        cuda_row_data_->cuda_column_hist_offsets(),
-        cuda_row_data_->cuda_partition_hist_offsets(),
-        cuda_row_data_->cuda_feature_partition_column_index_offsets(),
-        nullptr,
-        num_data_,
-        any_feature_unused_bytree_ ? column_used_bytree_device() : nullptr,
-        any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr,
-        static_cast<data_size_t>(min_data_in_leaf_),
-        min_sum_hessian_in_leaf_,
-        FalcataPlan::Get().row_batch,
-        dense_min_rows_per_thread, dense_chunk.prefix, dense_dls,
-        cuda_row_data_->dense_row_stride());
+          dense_min_rows_per_thread, dense_chunk.prefix, dense_dls,
+          cuda_row_data_->dense_row_stride(), grad_only_plane_);
       }
     }
 }

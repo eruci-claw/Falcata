@@ -116,6 +116,13 @@ class CUDARowData {
   /*! \brief Set the training config's feature_fraction before Init so dense_vec_narrow padding and single-partition
    *  merging only engage when feature_fraction >= 1.0 (feature-sampled runs use compact/masked paths instead). */
   void SetFeatureFraction(const double feature_fraction) { feature_fraction_ = feature_fraction; }
+  /*! \brief Set quantized bin count and vector-leaf plane count before Init so high-quant_bins (> 256)
+   *  dense datasets size partitions for 64-bit shared-memory histograms (eliminating the 16-bit 65534/bins
+   *  per-block row cap) and multi-target fused vector-leaf shared histograms. */
+  void SetQuantShared64Config(const int quant_bins, const int num_hist_planes) {
+    quant_bins_ = quant_bins;
+    num_hist_planes_ = num_hist_planes > 1 ? num_hist_planes : 1;
+  }
 
   // Host-side accessors for the CompactView path in CUDAHistogramConstructor.
   const std::vector<int>& host_feature_partition_column_index_offsets() const { return feature_partition_column_index_offsets_; }
@@ -271,6 +278,9 @@ class CUDARowData {
   int dense_row_stride_ = 0;
   /*! \brief training feature_fraction (see SetFeatureFraction) */
   double feature_fraction_ = 1.0;
+  /*! \brief effective quantized gradient bin count (0 when non-quantized) and histogram planes per leaf */
+  int quant_bins_ = 0;
+  int num_hist_planes_ = 1;
   /*! \brief whether to use double precision in histograms per block */
   bool gpu_use_dp_;
   /*! \brief colmajor_direct: Init may leave the 4-bit row-major matrix off the device */

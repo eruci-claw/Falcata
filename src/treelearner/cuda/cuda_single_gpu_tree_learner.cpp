@@ -2090,46 +2090,91 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
     quant.larger_num_bits = larger_num_bits;
   }
   global_timer.Start("CUDASingleGPUTreeLearner::ConstructHistogramForLeaf");
-  const bool use_pipelines = num_targets > 1 && cuda_histogram_constructor_->CanPipelineVectorConstruct();
-  if (use_pipelines) {
-    cuda_histogram_constructor_->FanOutPipelinesFromPrimary();
-  }
-  for (int t = 0; t < num_targets; ++t) {
+  if (config_->use_quantized_grad && num_targets > 1) {
+    const bool smaller_ok = num_data_in_smaller_leaf > config_->min_data_in_leaf &&
+                            sum_hessians_in_smaller_leaf > config_->min_sum_hessian_in_leaf;
+    const bool larger_ok = larger_leaf_index >= 0 &&
+                           num_data_in_larger_leaf > config_->min_data_in_leaf &&
+                           sum_hessians_in_larger_leaf > config_->min_sum_hessian_in_leaf;
+    const uint8_t construct_valid = (smaller_ok || larger_ok) ? 1 : 0;
+    const size_t total_descs = static_cast<size_t>(num_targets);
+    host_vec_plane_pair_descs_.resize(total_descs);
+    std::vector<const int32_t*> grad_planes(total_descs);
+    for (int t = 0; t < num_targets; ++t) {
+      CUDAHybridPairDescriptor d{};
+      d.smaller_struct = planes + t;
+      d.larger_struct = planes + num_targets + t;
+      d.smaller_leaf_index = smaller_leaf_index;
+      d.larger_leaf_index = larger_leaf_index;
+      d.num_data_in_smaller_leaf = num_data_in_smaller_leaf;
+      d.num_data_in_larger_leaf = num_data_in_larger_leaf;
+      d.construct_valid = construct_valid;
+      d.smaller_valid = smaller_ok ? 1 : 0;
+      d.larger_valid = larger_ok ? 1 : 0;
+      d.parent_num_bits = parent_num_bits;
+      d.smaller_num_bits = smaller_num_bits;
+      d.larger_num_bits = larger_num_bits;
+      host_vec_plane_pair_descs_[static_cast<size_t>(t)] = d;
+      grad_planes[static_cast<size_t>(t)] = reinterpret_cast<const int32_t*>(
+        cuda_gradient_discretizer_->discretized_gradients_and_hessians(t));
+    }
+    if (cuda_vec_plane_pair_descs_.Size() < total_descs) {
+      const size_t cap_pairs = static_cast<size_t>(std::max(1, config_->num_leaves / 2 + 2));
+      cuda_vec_plane_pair_descs_.Resize(cap_pairs * total_descs);
+    }
+    CopyFromHostToCUDADeviceAsync<CUDAHybridPairDescriptor>(
+      cuda_vec_plane_pair_descs_.RawData(), host_vec_plane_pair_descs_.data(),
+      total_descs, cuda_histogram_constructor_->hist_stream(), __FILE__, __LINE__);
+    const bool any_bit_change_copy =
+      larger_leaf_index >= 0 && parent_num_bits > 16 && larger_num_bits <= 16;
+    cuda_histogram_constructor_->ConstructHistogramsForLevelVector(
+      cuda_vec_plane_pair_descs_.RawDataReadOnly(),
+      host_vec_plane_pair_descs_.data(),
+      /*num_pairs=*/1,
+      num_targets,
+      grad_planes.data(),
+      num_data_in_smaller_leaf,
+      any_bit_change_copy);
+  } else {
+    const bool use_pipelines = num_targets > 1 && cuda_histogram_constructor_->CanPipelineVectorConstruct();
     if (use_pipelines) {
-      cuda_histogram_constructor_->SetActivePipeline(t % CUDAHistogramConstructor::kNumHistPipelines);
+      cuda_histogram_constructor_->FanOutPipelinesFromPrimary();
     }
-    // planes 1..T-1 accumulate gradients only: the hessian is target-independent
-    // and the finder reads it from plane 0, so their hessian cells are unused.
-    // (Quantized planes pack gradient and hessian into one word per row, so
-    // there the flag is inert -- plane t already carries plane 0's hessians.)
-    if (config_->use_quantized_grad) {
-      cuda_histogram_constructor_->SelectGradientPlane(
-        reinterpret_cast<const score_t*>(
-          cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
-        nullptr, /*grad_only=*/t > 0);
-    } else {
-      cuda_histogram_constructor_->SelectGradientPlane(
-        gradients_ + static_cast<size_t>(t) * num_data_,
-        hessians_ + static_cast<size_t>(t) * num_data_,
-        /*grad_only=*/t > 0);
+    for (int t = 0; t < num_targets; ++t) {
+      if (use_pipelines) {
+        cuda_histogram_constructor_->SetActivePipeline(t % CUDAHistogramConstructor::kNumHistPipelines);
+      }
+      // planes 1..T-1 accumulate gradients only: the hessian is target-independent
+      // and the finder reads it from plane 0, so their hessian cells are unused.
+      if (config_->use_quantized_grad) {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          reinterpret_cast<const score_t*>(
+            cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
+          nullptr, /*grad_only=*/t > 0);
+      } else {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          gradients_ + static_cast<size_t>(t) * num_data_,
+          hessians_ + static_cast<size_t>(t) * num_data_,
+          /*grad_only=*/t > 0);
+      }
+      cuda_histogram_constructor_->ConstructHistogramForLeaf(
+        planes + t,
+        planes + num_targets + t,
+        num_data_in_smaller_leaf,
+        num_data_in_larger_leaf,
+        num_data_in_smaller_leaf,
+        num_data_in_larger_leaf,
+        sum_hessians_in_smaller_leaf,
+        sum_hessians_in_larger_leaf,
+        smaller_num_bits);
+      cuda_histogram_constructor_->SubtractHistogramForLeaf(
+        planes + t,
+        planes + num_targets + t,
+        config_->use_quantized_grad, parent_num_bits, smaller_num_bits, larger_num_bits);
     }
-    cuda_histogram_constructor_->ConstructHistogramForLeaf(
-      planes + t,
-      planes + num_targets + t,
-      num_data_in_smaller_leaf,
-      num_data_in_larger_leaf,
-      num_data_in_smaller_leaf,
-      num_data_in_larger_leaf,
-      sum_hessians_in_smaller_leaf,
-      sum_hessians_in_larger_leaf,
-      smaller_num_bits);
-    cuda_histogram_constructor_->SubtractHistogramForLeaf(
-      planes + t,
-      planes + num_targets + t,
-      config_->use_quantized_grad, parent_num_bits, smaller_num_bits, larger_num_bits);
-  }
-  if (use_pipelines) {
-    cuda_histogram_constructor_->JoinPipelinesToPrimary(num_targets);
+    if (use_pipelines) {
+      cuda_histogram_constructor_->JoinPipelinesToPrimary(num_targets);
+    }
   }
   if (config_->use_quantized_grad) {
     cuda_histogram_constructor_->SelectGradientPlane(
@@ -2216,21 +2261,19 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
     CopyFromHostToCUDADeviceAsync<CUDAHybridPairDescriptor>(
       cuda_vec_plane_pair_descs_.RawData(), host_vec_plane_pair_descs_.data(),
       total_descs, cuda_histogram_constructor_->hist_stream(), __FILE__, __LINE__);
+    std::vector<const int32_t*> grad_planes(static_cast<size_t>(num_targets));
     for (int t = 0; t < num_targets; ++t) {
-      const size_t offset = static_cast<size_t>(t) * static_cast<size_t>(num_pairs);
-      cuda_histogram_constructor_->SelectGradientPlane(
-        reinterpret_cast<const score_t*>(
-          cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
-        nullptr, /*grad_only=*/t > 0);
-      cuda_histogram_constructor_->SetLevelHostPairDescs(
-        host_vec_plane_pair_descs_.data() + offset, num_pairs);
-      cuda_histogram_constructor_->ConstructHistogramsForLevel(
-        cuda_vec_plane_pair_descs_.RawDataReadOnly() + offset,
-        num_pairs,
-        max_num_data_in_smaller_leaf,
-        any_bit_change_copy);
-      cuda_histogram_constructor_->SetLevelHostPairDescs(nullptr, 0);
+      grad_planes[static_cast<size_t>(t)] = reinterpret_cast<const int32_t*>(
+        cuda_gradient_discretizer_->discretized_gradients_and_hessians(t));
     }
+    cuda_histogram_constructor_->ConstructHistogramsForLevelVector(
+      cuda_vec_plane_pair_descs_.RawDataReadOnly(),
+      host_vec_plane_pair_descs_.data(),
+      num_pairs,
+      num_targets,
+      grad_planes.data(),
+      max_num_data_in_smaller_leaf,
+      any_bit_change_copy);
   } else {
     // Non-quantized vector-leaf: keep all T planes of each pair back-to-back on the primary stream
     // so deterministic dense constructs reuse the single L2-resident det_slots slab (4 concurrent

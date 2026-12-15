@@ -217,6 +217,8 @@ struct CUDADeviceLevelConstructShape {
   /*! \brief code words: cuda_plan keys pair_code5_flat / pair_code5_epilogue / pair_code5_flat_table */
   int code5_flat;
   int code5_epilogue_mode;
+  /*! \brief 1 when quantized dense construct uses 64-bit shared histograms (no 65534/bins block row cap) */
+  int quant_shared64;
 };
 
 /*! \brief categorical datasets on the complete device tree: the per-level categorical split list the select emits and

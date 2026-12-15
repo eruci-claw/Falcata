@@ -948,9 +948,10 @@ __device__ __forceinline__ void DeviceLevelPairsBlock(const CUDADeviceLevelConfi
   // level_row_blocks' floor, per_pair_rows and pair_block_map), as the host computes it from its descriptors
   const CUDADeviceLevelConstructShape& sh = cfg.shape;
   const int block_y = sh.block_y;
+  const int cap_bins = sh.quant_shared64 ? 0 : cfg.num_grad_quant_bins;
   int grid_y = HybridBatchedConstructGridDimYQuant(
     max_smaller, n, block_y, cfg.construct_min_grid_dim_y, cfg.construct_min_rows_per_thread,
-    cfg.construct_saturation_floor, cfg.num_grad_quant_bins);
+    cfg.construct_saturation_floor, cap_bins);
   // a pair's descriptor as this thread wrote it above: whether it has rows to construct, and their count
   const auto pair_rows = [&](const int k) -> data_size_t {
     const CUDAHybridPairDescriptor& desc = cfg.pair_descs[k];
@@ -1009,7 +1010,7 @@ __device__ __forceinline__ void DeviceLevelPairsBlock(const CUDADeviceLevelConfi
       // per_pair_rows: the pair's own formula, never above the level's
       const int y = HybridBatchedConstructGridDimYQuant(
         num_smaller, n, block_y, sh.per_pair_min_grid, sh.per_pair_min_rows, cfg.construct_saturation_floor,
-        cfg.num_grad_quant_bins);
+        cap_bins);
       pair_grid_y = max(1, min(pair_grid_y, y));
     }
     const int64_t dim_y = static_cast<int64_t>(pair_grid_y) * block_y;
