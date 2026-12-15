@@ -229,6 +229,7 @@ class CUDAEnsembleTrainer {
   // (std::deque never relocates elements).
   std::deque<CUDAVector<score_t>> slot_grads_;
   std::deque<CUDAVector<score_t>> slot_hess_;
+  std::deque<CUDAVector<score_t>> slot_grad_minmax_;
   std::deque<CUDAVector<data_size_t>> slot_bag_scratch_;
   std::deque<CUDAVector<data_size_t>> slot_bag_block_buf_;
   std::deque<CUDAColumnData::ScoreNodeStaging> slot_score_staging_;
@@ -260,20 +261,20 @@ void EnsembleLaunchRegressionL2Gradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, data_size_t first_active_row, data_size_t num_data,
     score_t* out_grads, score_t* out_hess, bool write_hess, cudaStream_t stream,
-    double const_score = 0.0);
+    double const_score = 0.0, score_t* out_minmax_4blocks = nullptr);
 
 void EnsembleLaunchBinaryGradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, data_size_t first_active_row,
     double sigmoid, double label_w_neg, double label_w_pos, double focal_gamma,
     data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
-    double const_score = 0.0);
+    double const_score = 0.0, score_t* out_minmax_4blocks = nullptr);
 
 void EnsembleLaunchCrossEntropyGradients(
     const double* scores, const label_t* labels, const label_t* data_weights,
     const uint8_t* row_mult, data_size_t first_active_row,
     data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
-    double const_score = 0.0);
+    double const_score = 0.0, score_t* out_minmax_4blocks = nullptr);
 
 void EnsembleLaunchValidLossSum(
     const double* scores, const label_t* labels, const label_t* data_weights,

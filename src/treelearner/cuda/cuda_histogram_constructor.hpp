@@ -124,6 +124,7 @@ constexpr int kFill4BitTiledMaxSlots = 256;
  *  largest block, the grid's y extent and the warp width. Memoised per device (CurrentDeviceLaunchLimits). */
 struct DeviceLaunchLimits {
   size_t shared_bytes_per_block = 0;
+  size_t optin_shared_bytes_per_block = 0;
   int max_threads_per_block = 0;
   int max_grid_dim_y = 0;
   int warp_size = 0;
@@ -616,6 +617,20 @@ class CUDAHistogramConstructor {
    *  scratch, no event, no fix/subtract); the caller runs SubtractHistogramsForLevel per pair chunk after it */
   void ConstructHistogramsForLevelOnly(const CUDAHybridPairDescriptor* pair_descs, const int num_pairs);
 
+  /*! \brief Fused multi-target quantized histogram construct + single batched fix/subtract for vector_leaf.
+   *  `plane_pair_descs` has plane-major layout [t * num_pairs + pair]. Reads row_data once per SMEM pass
+   *  (all T=3..4 planes in one pass on sm_86, 2 planes/pass on sm_61), using uint64_t for plane 0 when
+   *  UseQuantShared64() is active and int32_t grad-only accumulators for planes t >= 1. Falls back to the
+   *  per-plane path when layout/bit-type is ineligible. */
+  void ConstructHistogramsForLevelVector(
+    const CUDAHybridPairDescriptor* plane_pair_descs,
+    const CUDAHybridPairDescriptor* host_plane_pair_descs,
+    const int num_pairs,
+    const int num_targets,
+    const int32_t* const* grad_planes,
+    const data_size_t max_num_data_in_smaller_leaf,
+    const bool any_pair_needs_bit_change_copy);
+
   /*! \brief the deferred fix+subtract tail of ConstructHistogramsForLevel
    *  (defer_subtract=true). Multi-GPU inserts the level all-reduce of the
    *  smaller-leaf histograms between construct and this call: the mfb fix
@@ -908,7 +923,7 @@ class CUDAHistogramConstructor {
   /*! \brief cuda_plan key dense_vec_narrow: whether quantized dense constructs take the sub-warp TX x {32,64} kernel
    *  with aligned uint32 loads */
   bool DenseVecNarrowEligible() const {
-    if (!FalcataPlan::Get().dense_vec_narrow || !use_quantized_grad_ ||
+    if (!FalcataPlan::Get().dense_vec_narrow || !use_quantized_grad_ || UseQuantShared64() ||
         use_compact_view_ || any_feature_unused_bytree_ || cuda_row_data_ == nullptr) {
       return false;
     }
@@ -944,6 +959,49 @@ class CUDAHistogramConstructor {
   }
   int DeviceLevelConstructMinGridDimY() const { return min_grid_dim_y_; }
   int DeviceLevelNumGradQuantBins() const { return use_quantized_grad_ ? num_grad_quant_bins_ : 0; }
+  /*! \brief Maximum histogram bin count across all row-data feature partitions. */
+  uint32_t QuantMaxPartitionBins() const {
+    if (cuda_row_data_ == nullptr) {
+      return 0;
+    }
+    const std::vector<uint32_t>& offsets = cuda_row_data_->host_partition_hist_offsets();
+    uint32_t max_bins = 0;
+    for (size_t p = 1; p < offsets.size(); ++p) {
+      const uint32_t span = offsets[p] - offsets[p - 1];
+      if (span > max_bins) {
+        max_bins = span;
+      }
+    }
+    return max_bins;
+  }
+  /*! \brief Dynamic shared memory bytes for 64-bit (int32 grad + uint32 hess) quantized dense histograms. */
+  size_t QuantShared64SmemBytes() const {
+    const uint32_t max_bins = QuantMaxPartitionBins();
+    if (max_bins == 0) {
+      return 0;
+    }
+    return ((static_cast<size_t>(max_bins) * sizeof(uint64_t)) + 15) & ~static_cast<size_t>(15);
+  }
+  /*! \brief Whether high-quant_bins (> 256) dense quantized constructs accumulate in 64-bit shared memory
+   *  (uint64_t: int32 grad << 32 | uint32 hess) instead of 32-bit (int16+int16), eliminating the
+   *  65534 / num_grad_quant_bins per-block row cap (31 rows/block at 2048 bins). */
+  bool UseQuantShared64() const {
+    if (!use_quantized_grad_ || num_grad_quant_bins_ <= 256 ||
+        cuda_row_data_ == nullptr || cuda_row_data_->is_sparse() ||
+        cuda_row_data_->NumLargeBinPartition() != 0) {
+      return false;
+    }
+    const size_t smem = QuantShared64SmemBytes();
+    const DeviceLaunchLimits lim = CurrentDeviceLaunchLimits();
+    const size_t max_smem = lim.optin_shared_bytes_per_block > 48 * 1024
+        ? (lim.optin_shared_bytes_per_block - 1024)
+        : lim.shared_bytes_per_block;
+    return smem > 0 && smem <= max_smem;
+  }
+  /*! \brief Effective quant bin count for the 16-bit shared-memory row cap (0 when 64-bit shared hist is active). */
+  int QuantSharedCapBins() const {
+    return (use_quantized_grad_ && !UseQuantShared64()) ? num_grad_quant_bins_ : 0;
+  }
   /*! \brief the learner resolved the quantization bin count again (CUDASingleGPUTreeLearner::ResetIsConstantHessian):
    *  every launch shape reads it per call */
   void SetNumGradQuantBins(const int num_grad_quant_bins) { num_grad_quant_bins_ = num_grad_quant_bins; }
@@ -1272,6 +1330,15 @@ class CUDAHistogramConstructor {
     const int num_pairs,
     const data_size_t max_num_data_in_smaller_leaf,
     const data_size_t* level_smaller_num_data);
+
+  /*! \brief Fused multi-target quantized dense batched construct for 8-bit PackRaw8 data; returns true if handled. */
+  bool LaunchConstructHistogramBatchedQuantVector8Bit(
+    const CUDAHybridPairDescriptor* plane_pair_descs,
+    const CUDAHybridPairDescriptor* host_plane0_pair_descs,
+    const int num_pairs,
+    const int num_targets,
+    const int32_t* const* grad_planes,
+    const data_size_t max_num_data_in_smaller_leaf);
 
   /*! \brief USE_GH2: feed the construct kernel the interleaved float2
    *  gradient/hessian copy (see GHInterleaveEnabled); compile-time so the

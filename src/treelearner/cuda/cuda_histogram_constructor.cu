@@ -684,6 +684,14 @@ DeviceLaunchLimits CurrentDeviceLaunchLimits() {
   int shared_bytes = 0;
   CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&shared_bytes, cudaDevAttrMaxSharedMemoryPerBlock, device));
   limits.shared_bytes_per_block = static_cast<size_t>(shared_bytes);
+  int optin_shared_bytes = 0;
+  if (cudaDeviceGetAttribute(&optin_shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
+      optin_shared_bytes > shared_bytes) {
+    limits.optin_shared_bytes_per_block = static_cast<size_t>(optin_shared_bytes);
+  } else {
+    cudaGetLastError();
+    limits.optin_shared_bytes_per_block = limits.shared_bytes_per_block;
+  }
   CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&limits.max_threads_per_block, cudaDevAttrMaxThreadsPerBlock, device));
   CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&limits.max_grid_dim_y, cudaDevAttrMaxGridDimY, device));
   CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&limits.warp_size, cudaDevAttrWarpSize, device));
@@ -3350,14 +3358,17 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   int block_dim_y = 0;
   CalcConstructHistogramBatchedKernelDim(&grid_dim_x, &grid_dim_y, &block_dim_x, &block_dim_y, 1, 2);
   const int cc = std::max(1, max_num_compact_cols_per_partition_);
+  const bool q64 = UseQuantShared64();
+  const int cap_bins = QuantSharedCapBins();
   if (use_compact_view_) {
     block_dim_x = cc > NUM_THREADS_PER_BLOCK ? (cc + 1) / 2 : cc;
     block_dim_y = std::max(1, BatchedConstructThreads() / block_dim_x);
-    block_dim_y = HybridQuantConstructBlockDimY(block_dim_y, use_quantized_grad_ ? num_grad_quant_bins_ : 0);
+    block_dim_y = HybridQuantConstructBlockDimY(block_dim_y, cap_bins);
   }
   shape->block_y = block_dim_y;
   shape->grid_x = grid_dim_x;
   shape->block_x = block_dim_x;
+  shape->quant_shared64 = q64 ? 1 : 0;
   if (DenseVecNarrowEligible()) {
     shape->pair_mode = 0;
     shape->kernel_kind = 1;  // cuda_plan key dense_vec_narrow: warp-cooperative sub-warp narrow kernel
@@ -3370,11 +3381,11 @@ void CUDAHistogramConstructor::DeviceLevelConstructShape(CUDADeviceLevelConstruc
   const int bins = use_quantized_grad_ ? num_grad_quant_bins_ : 0;
   const FalcataPlan& plan = FalcataPlan::Get();
   const bool indirect = UseDeviceGraphIndirect();
-  if (!use_quantized_grad_ || !(use_compact_view_ && compact_is_4bit_ && compact_codec_ == PackCodecId::kNibble4 && plan.pair_hist &&
+  if (q64 || !use_quantized_grad_ || !(use_compact_view_ && compact_is_4bit_ && compact_codec_ == PackCodecId::kNibble4 && plan.pair_hist &&
         compact_pair_joint_max_ > 0 && compact_pair_joint_max_ * sizeof(int32_t) <= 48 * 1024 &&
         (cc + 1) / 2 * block_dim_y <= PairJointMaxThreadsPerBlock())) {
     if (indirect && use_compact_view_) {
-      BucketDenseCompactBlockDim(bins, &shape->block_x, &shape->block_y);
+      BucketDenseCompactBlockDim(cap_bins, &shape->block_x, &shape->block_y);
     }
     return;  // the dense batched kernel
   }

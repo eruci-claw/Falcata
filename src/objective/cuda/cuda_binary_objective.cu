@@ -910,6 +910,88 @@ double CUDACrossEntropy::LaunchCalcInitScoreKernel(const int /*class_id*/) const
   return boost_from_score;
 }
 
+__device__ __forceinline__ bool LeanFloatToDoubleChecked(const float f, double* out) {
+  const unsigned int fbits = static_cast<unsigned int>(__float_as_int(f));
+  const unsigned int exp = (fbits >> 23) & 0xffu;
+  const unsigned long long sign = static_cast<unsigned long long>(fbits >> 31) << 63;  // NOLINT(runtime/int)
+  if (exp == 0u) {
+    if ((fbits & 0x7fffffu) != 0u) {
+      return false;
+    }
+    *out = __longlong_as_double(static_cast<long long>(sign));  // NOLINT(runtime/int)
+    return true;
+  }
+  if (exp == 0xffu) {
+    return false;
+  }
+  const unsigned long long biased = static_cast<unsigned long long>(exp) + (1023u - 127u);  // NOLINT(runtime/int)
+  *out = __longlong_as_double(static_cast<long long>(  // NOLINT(runtime/int)
+      sign | (biased << 52) | (static_cast<unsigned long long>(fbits & 0x7fffffu) << 29)));  // NOLINT(runtime/int)
+  return true;
+}
+
+template <bool USE_WEIGHT>
+__device__ __forceinline__ bool CrossEntropyLean(
+    const double score, const label_t label, const double sample_weight,
+    float* out_gradient, float* out_hessian) {
+  if (!(score > -37.0 && score <= 80.0)) {
+    return false;
+  }
+  double y = 0.0;
+  double om_y = 0.0;
+  if (!LeanFloatToDoubleChecked(static_cast<float>(label), &y) ||
+      !LeanFloatToDoubleChecked(static_cast<float>(1.0f - label), &om_y)) {
+    return false;
+  }
+  const double x = -score;
+  const float kf = rintf(LeanApproxFloat(x) * 92.3324826168936f);  // 64 / ln2
+  const int k = static_cast<int>(kf);
+  const double kd = LeanFloatToDouble(kf);
+  double r = fma(-kd, 0x1.62e42fefa39efp-7, x);
+  r = fma(-kd, 0x1.abc9e3b39803fp-62, r);
+  const float rf = LeanApproxFloat(r);
+  float t = 1.38888888888888889e-03f;  // 1/6!
+  t = fmaf(t, rf, 8.33333333333333333e-03f);  // 1/5!
+  t = fmaf(t, rf, 4.16666666666666667e-02f);  // 1/4!
+  t = fmaf(t, rf, 1.66666666666666667e-01f);  // 1/3!
+  double p = fma(LeanFloatToDouble(t), r, 0.5);
+  p = fma(p, r, 1.0);
+  p = fma(p, r, 1.0);
+  const double scaled = p * kLeanExp2Table[k & 63];
+  const double e = __longlong_as_double(__double_as_longlong(scaled) + (static_cast<long long>(k >> 6) << 52));  // NOLINT(runtime/int)
+  const double d = 1.0 + e;
+  const double inv0 = LeanFloatToDouble(__frcp_rn(LeanApproxFloat(d)));
+  const double inv_d = fma(fma(-d, inv0, 1.0), inv0, inv0);
+  const double num_g = fma(-y, e, om_y);
+  double g = num_g * inv_d;
+  double h = (e * inv_d) * inv_d;
+  if (USE_WEIGHT) {
+    if (!LeanWideNormal(g) || !LeanWideNormal(h)) {
+      return false;
+    }
+    g = g * sample_weight;
+    h = h * sample_weight;
+  }
+  const float g_abs = fabsf(LeanApproxFloat(g));
+  if (!(g_abs > 1.0e-5f)) {
+    return false;
+  }
+  const float w_scale = USE_WEIGHT ? fabsf(LeanApproxFloat(sample_weight)) : 1.0f;
+  if (USE_WEIGHT && !(w_scale > 0.0f && isfinite(w_scale))) {
+    return false;
+  }
+  const float g_margin = 512.0f * (w_scale / g_abs) + 2048.0f + 64.0f;
+  const float h_margin = 4096.0f + 64.0f;
+  float g_out = 0.0f;
+  float h_out = 0.0f;
+  if (!LeanSettledFloat(g, g_margin, &g_out) || !LeanSettledFloat(h, h_margin, &h_out)) {
+    return false;
+  }
+  *out_gradient = g_out;
+  *out_hessian = h_out;
+  return true;
+}
+
 __device__ __forceinline__ void CrossEntropyGradHessCUDA(
     const double score, const label_t label, double* out_g, double* out_h) {
   if (score > -37.0) {
@@ -928,15 +1010,27 @@ template <bool USE_WEIGHT>
 __global__ void GetGradientsKernel_CrossEntropy(
     const double* cuda_scores, const label_t* cuda_labels,
     const label_t* cuda_weights, const data_size_t num_data,
-    score_t* cuda_out_gradients, score_t* cuda_out_hessians) {
+    score_t* cuda_out_gradients, score_t* cuda_out_hessians,
+    const bool use_lean) {
   PdlLaunchDependents();
   const data_size_t data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
   if (data_index < num_data) {
+    const double s = cuda_scores[data_index];
+    const label_t lbl = cuda_labels[data_index];
+    const double w = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+    if (kLeanScoreIsFloat && use_lean) {
+      float g_lean = 0.0f;
+      float h_lean = 0.0f;
+      if (CrossEntropyLean<USE_WEIGHT>(s, lbl, w, &g_lean, &h_lean)) {
+        cuda_out_gradients[data_index] = static_cast<score_t>(g_lean);
+        cuda_out_hessians[data_index] = static_cast<score_t>(h_lean);
+        return;
+      }
+    }
     double g = 0.0;
     double h = 0.0;
-    CrossEntropyGradHessCUDA(cuda_scores[data_index], cuda_labels[data_index], &g, &h);
+    CrossEntropyGradHessCUDA(s, lbl, &g, &h);
     if (USE_WEIGHT) {
-      const double w = static_cast<double>(cuda_weights[data_index]);
       g *= w;
       h *= w;
     }
@@ -950,6 +1044,7 @@ __global__ void GetGradientsChunk256Kernel_CrossEntropy(
     const double* cuda_scores, const label_t* cuda_labels,
     const label_t* cuda_weights, const data_size_t num_data,
     score_t* cuda_out_gradients, score_t* cuda_out_hessians,
+    const bool use_lean,
     score_t* out_grad_min, score_t* out_grad_max,
     score_t* out_hess_min, score_t* out_hess_max) {
   PdlLaunchDependents();
@@ -966,16 +1061,27 @@ __global__ void GetGradientsChunk256Kernel_CrossEntropy(
   for (int k = 0; k < kRowsPerThread; ++k) {
     const data_size_t data_index = chunk_start + static_cast<data_size_t>(k * kThreads + threadIdx.x);
     if (full_chunk || data_index < num_data) {
-      double g = 0.0;
-      double h = 0.0;
-      CrossEntropyGradHessCUDA(cuda_scores[data_index], cuda_labels[data_index], &g, &h);
-      if (USE_WEIGHT) {
-        const double w = static_cast<double>(cuda_weights[data_index]);
-        g *= w;
-        h *= w;
+      const double s = cuda_scores[data_index];
+      const label_t lbl = cuda_labels[data_index];
+      const double w = USE_WEIGHT ? static_cast<double>(cuda_weights[data_index]) : 1.0;
+      score_t grad_val;
+      score_t hess_val;
+      float g_lean = 0.0f;
+      float h_lean = 0.0f;
+      if (kLeanScoreIsFloat && use_lean && CrossEntropyLean<USE_WEIGHT>(s, lbl, w, &g_lean, &h_lean)) {
+        grad_val = static_cast<score_t>(g_lean);
+        hess_val = static_cast<score_t>(h_lean);
+      } else {
+        double g = 0.0;
+        double h = 0.0;
+        CrossEntropyGradHessCUDA(s, lbl, &g, &h);
+        if (USE_WEIGHT) {
+          g *= w;
+          h *= w;
+        }
+        grad_val = static_cast<score_t>(g);
+        hess_val = static_cast<score_t>(h);
       }
-      const score_t grad_val = static_cast<score_t>(g);
-      const score_t hess_val = static_cast<score_t>(h);
       cuda_out_gradients[data_index] = grad_val;
       cuda_out_hessians[data_index] = hess_val;
       g_min = SelectMin(g_min, grad_val);
@@ -1031,6 +1137,7 @@ void CUDACrossEntropy::LaunchGetGradientsKernel(const double* scores, score_t* g
   }
   const int num_blocks = (num_data_ + GET_GRADIENTS_BLOCK_SIZE_BINARY - 1) / GET_GRADIENTS_BLOCK_SIZE_BINARY;
   const bool fuse_minmax = FalcataPlan::Get().grad_minmax_fuse && FalcataPlan::Get().quant_training;
+  const bool use_lean = FalcataPlan::Get().gradient_fp64_lean;
   if (fuse_minmax) {
     score_t* mm = PreparePrecomputedGradMinMax(gradients, hessians, num_data_, num_blocks, 1);
     score_t* g_min = mm;
@@ -1040,19 +1147,19 @@ void CUDACrossEntropy::LaunchGetGradientsKernel(const double* scores, score_t* g
     constexpr int kChunk256Threads = 256;
     if (cuda_weights_ == nullptr) {
       GetGradientsChunk256Kernel_CrossEntropy<false><<<num_blocks, kChunk256Threads>>>(
-        scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
+        scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, use_lean, g_min, g_max, h_min, h_max);
     } else {
       GetGradientsChunk256Kernel_CrossEntropy<true><<<num_blocks, kChunk256Threads>>>(
-        scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, g_min, g_max, h_min, h_max);
+        scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, use_lean, g_min, g_max, h_min, h_max);
     }
     return;
   }
   if (cuda_weights_ == nullptr) {
     GetGradientsKernel_CrossEntropy<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
-      scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians);
+      scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, use_lean);
   } else {
     GetGradientsKernel_CrossEntropy<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
-      scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians);
+      scores, cuda_label_, cuda_weights_, num_data_, gradients, hessians, use_lean);
   }
 }
 

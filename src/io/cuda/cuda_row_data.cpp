@@ -408,6 +408,17 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
       }
     }
   }
+  // High-quant_bins (> 256) dense datasets use 64-bit (8B/bin) shared-memory histograms so blocks
+  // are not capped at 65534 / quant_bins rows (e.g., 31 rows/block at 2048 bins). Cap partition
+  // bins so 64-bit shared tables fit in the default 48 KB per-block limit (6000 bins = 48000 B for
+  // scalar; 4096 bins = 32 KB + 16 KB/target for multi-target fused vector_leaf passes).
+  const bool quant_shared64_layout = (quant_bins_ > 256) && !is_sparse_;
+  if (quant_shared64_layout) {
+    const uint32_t target_bins = (num_hist_planes_ > 1) ? 4096u : 6000u;
+    if (target_bins < max_num_bin_per_partition && max_bin_per_col <= target_bins) {
+      max_num_bin_per_partition = target_bins;
+    }
+  }
   // Shape-specialized column cap (see ConstructColumnCap): 504 upstream, lower
   // for low-bin many-feature data to raise construct block_dim_y. Auto-trigger:
   // QUANT training AND per-column bins are small (<= kLowBinPerCol) AND there are
@@ -448,7 +459,7 @@ void CUDARowData::DivideCUDAFeatureGroups(const Dataset* train_data, TrainingSha
   // gives fewer partitions, of at most 504 columns (one column per construct thread). Dense row data only (the
   // sparse kernels keep their table); quantized training only (the non-quantized kernels' tables are not widened).
   if (FalcataPlan::Get().dense_wide_hist && FalcataPlan::Get().quant_training && !is_sparse_ &&
-      max_bin_per_col > 16 && num_partitions > 1) {
+      !quant_shared64_layout && max_bin_per_col > 16 && num_partitions > 1) {
     const int standard_max_columns = max_num_column_per_partition_;
     // the 504-thread construct block runs 504 / columns row lanes of one column per thread (the widest partition's
     // columns, see CalcConstructHistogramBatchedKernelDim). The 2x static division is kept only if its block has at

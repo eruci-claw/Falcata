@@ -2616,6 +2616,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
     // colmajor_direct: no row-major matrix when the Dataset's columns can serve (the tree learner then builds a view)
     cuda_row_data_->RequestDense4BitColumnsOnly(FalcataPlan::Get().colmajor_fill && FalcataPlan::Get().colmajor_direct);
     cuda_row_data_->SetFeatureFraction(feature_fraction_);
+    cuda_row_data_->SetQuantShared64Config(use_quantized_grad_ ? num_grad_quant_bins_ : 0, num_hist_planes_);
     cuda_row_data_->Init(train_data, share_state);
   }
   InitDense8BitColPtrs(train_data);
@@ -3250,6 +3251,47 @@ void CUDAHistogramConstructor::ConstructHistogramsForLevelOnly(const CUDAHybridP
   global_timer.Stop("CUDAHistogramConstructor::ConstructHistogramsForLevel");
 }
 
+void CUDAHistogramConstructor::ConstructHistogramsForLevelVector(
+  const CUDAHybridPairDescriptor* plane_pair_descs,
+  const CUDAHybridPairDescriptor* host_plane_pair_descs,
+  const int num_pairs,
+  const int num_targets,
+  const int32_t* const* grad_planes,
+  const data_size_t max_num_data_in_smaller_leaf,
+  const bool any_pair_needs_bit_change_copy) {
+  fused_root_ready_ = false;
+  if (num_pairs <= 0 || num_targets <= 0) {
+    return;
+  }
+  if (use_quantized_grad_ && num_targets > 1 &&
+      static_cast<int64_t>(num_targets) * static_cast<int64_t>(num_pairs) <= 65535) {
+    global_timer.Start("CUDAHistogramConstructor::ConstructHistogramsForLevel");
+    if (LaunchConstructHistogramBatchedQuantVector8Bit(
+          plane_pair_descs, host_plane_pair_descs, num_pairs, num_targets,
+          grad_planes, max_num_data_in_smaller_leaf)) {
+      const int total_pairs = num_targets * num_pairs;
+      if (any_pair_needs_bit_change_copy) {
+        const size_t needed = BitChangeScratchEntries(total_pairs);
+        if (hist_buffer_for_num_bit_change_.Size() < needed) {
+          hist_buffer_for_num_bit_change_.Resize(needed);
+        }
+      }
+      SubtractHistogramsForLevel(plane_pair_descs, total_pairs, any_pair_needs_bit_change_copy);
+      global_timer.Stop("CUDAHistogramConstructor::ConstructHistogramsForLevel");
+      return;
+    }
+    global_timer.Stop("CUDAHistogramConstructor::ConstructHistogramsForLevel");
+  }
+  for (int t = 0; t < num_targets; ++t) {
+    const size_t offset = static_cast<size_t>(t) * static_cast<size_t>(num_pairs);
+    SelectGradientPlane(reinterpret_cast<const score_t*>(grad_planes[t]), nullptr, /*grad_only=*/t > 0);
+    SetLevelHostPairDescs(host_plane_pair_descs != nullptr ? host_plane_pair_descs + offset : nullptr, num_pairs);
+    ConstructHistogramsForLevel(plane_pair_descs + offset, num_pairs, max_num_data_in_smaller_leaf,
+                                any_pair_needs_bit_change_copy);
+    SetLevelHostPairDescs(nullptr, 0);
+  }
+}
+
 void CUDAHistogramConstructor::SubtractHistogramsForLevel(
   const CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs,
@@ -3399,8 +3441,9 @@ void CUDAHistogramConstructor::SubtractHistogramForLeaf(
 // Returns the maximum safe rows-per-thread for the quantized path.
 int CUDAHistogramConstructor::QuantConstructMaxRowsPerThread(const int block_dim_y) const {
   // single source shared with the graph controller and the device row-grouping
-  // replica (cuda_histogram_constructor.hpp)
-  return HybridQuantConstructMaxRowsPerThread(num_grad_quant_bins_, block_dim_y);
+  // replica (cuda_histogram_constructor.hpp); 0 cap_bins when 64-bit shared hist is active
+  const int cap_bins = QuantSharedCapBins();
+  return cap_bins > 0 ? HybridQuantConstructMaxRowsPerThread(cap_bins, block_dim_y) : NUM_DATA_PER_THREAD;
 }
 
 void CUDAHistogramConstructor::CalcConstructHistogramKernelDim(
@@ -3416,11 +3459,11 @@ void CUDAHistogramConstructor::CalcConstructHistogramKernelDim(
   }
   *block_dim_y = NUM_THREADS_PER_BLOCK / *block_dim_x;
   // packed-shared-hist row budget is per block (see HybridQuantConstructBlockDimY)
-  *block_dim_y = HybridQuantConstructBlockDimY(
-    *block_dim_y, use_quantized_grad_ ? num_grad_quant_bins_ : 0);
+  const int cap_bins = QuantSharedCapBins();
+  *block_dim_y = HybridQuantConstructBlockDimY(*block_dim_y, cap_bins);
   *grid_dim_x = cuda_row_data_->num_feature_partitions();
   int rows_per_thread = NUM_DATA_PER_THREAD;
-  if (use_quantized_grad_) {
+  if (cap_bins > 0) {
     rows_per_thread = std::min(rows_per_thread, QuantConstructMaxRowsPerThread(*block_dim_y));
   }
   *grid_dim_y = std::max(min_grid_dim_y_,
@@ -3441,8 +3484,8 @@ void CUDAHistogramConstructor::CalcConstructHistogramBatchedKernelDim(
   }
   *block_dim_y = BatchedConstructThreads() / *block_dim_x;
   // packed-shared-hist row budget is per block (see HybridQuantConstructBlockDimY)
-  *block_dim_y = HybridQuantConstructBlockDimY(
-    *block_dim_y, use_quantized_grad_ ? num_grad_quant_bins_ : 0);
+  const int cap_bins = QuantSharedCapBins();
+  *block_dim_y = HybridQuantConstructBlockDimY(*block_dim_y, cap_bins);
   *grid_dim_x = cuda_row_data_->num_feature_partitions();
   // The per-leaf sizing forces min_grid_dim_y_ y-blocks to saturate the device
   // for a SINGLE leaf; every active block, however, pays a fixed shared-hist
@@ -3458,7 +3501,7 @@ void CUDAHistogramConstructor::CalcConstructHistogramBatchedKernelDim(
   *grid_dim_y = HybridBatchedConstructGridDimYQuant(
     max_num_data_in_smaller_leaf, num_pairs, *block_dim_y, min_grid_dim_y_,
     BatchConstructMinRowsPerThread(), BatchConstructSaturationFloor(),
-    use_quantized_grad_ ? num_grad_quant_bins_ : 0);
+    cap_bins);
 }
 
 void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, TrainingShareStates* share_states) {
@@ -3486,6 +3529,7 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   cuda_row_data_.reset(new CUDARowData(train_data, share_states, gpu_device_id_, gpu_use_dp_));
   cuda_row_data_->RequestDense4BitColumnsOnly(FalcataPlan::Get().colmajor_fill && FalcataPlan::Get().colmajor_direct);
   cuda_row_data_->SetFeatureFraction(feature_fraction_);
+  cuda_row_data_->SetQuantShared64Config(use_quantized_grad_ ? num_grad_quant_bins_ : 0, num_hist_planes_);
   cuda_row_data_->Init(train_data, share_states);
   quant_dense_dyn_smem_bytes_ = 0;
   InitDense8BitColPtrs(train_data);

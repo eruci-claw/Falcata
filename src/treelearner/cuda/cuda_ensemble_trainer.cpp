@@ -7,6 +7,7 @@
 #include "cuda_ensemble_trainer.hpp"
 
 #include <Falcata/cuda/cuda_utils.hu>
+#include <Falcata/falcata_plan.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 
@@ -674,6 +675,12 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     slot_grads_.back().Resize(static_cast<size_t>(num_data_));
     slot_hess_.emplace_back();
     slot_hess_.back().Resize(static_cast<size_t>(num_data_));
+    slot_grad_minmax_.emplace_back();
+    if (base_config_.use_quantized_grad) {
+      const int mm_blocks = (num_data_ + ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize - 1) /
+                            ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize;
+      slot_grad_minmax_.back().Resize(static_cast<size_t>(4) * static_cast<size_t>(mm_blocks));
+    }
     if (is_constant_hessian_) {
       std::vector<score_t> ones(static_cast<size_t>(num_data_), 1.0f);
       CopyFromHostToCUDADevice<score_t>(slot_hess_.back().RawData(), ones.data(), ones.size(), __FILE__, __LINE__);
@@ -730,6 +737,12 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       grads.Resize(static_cast<size_t>(num_data_));
       CUDAVector<score_t> hess;
       hess.Resize(static_cast<size_t>(num_data_));
+      CUDAVector<score_t> grad_minmax;
+      if (base_config_.use_quantized_grad) {
+        const int mm_blocks = (num_data_ + ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize - 1) /
+                              ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize;
+        grad_minmax.Resize(static_cast<size_t>(4) * static_cast<size_t>(mm_blocks));
+      }
       if (is_constant_hessian_) {
         CopyFromCUDADeviceToCUDADevice<score_t>(hess.RawData(), slot_hess_[0].RawData(),
                                                 static_cast<size_t>(num_data_), __FILE__, __LINE__);
@@ -754,6 +767,8 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
       slot_grads_.back().Swap(&grads);
       slot_hess_.emplace_back();
       slot_hess_.back().Swap(&hess);
+      slot_grad_minmax_.emplace_back();
+      slot_grad_minmax_.back().Swap(&grad_minmax);
       slot_bag_scratch_.emplace_back();
       slot_bag_block_buf_.emplace_back();
       slot_score_staging_.emplace_back();
@@ -1105,22 +1120,35 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
 
       const double* grad_scores = m.is_rf ? nullptr : m.cuda_scores.RawDataReadOnly();
+      const bool fuse_mm = base_config_.use_quantized_grad && FalcataPlan::Get().grad_minmax_fuse &&
+                           slot_grad_minmax_[w].Size() > 0;
+      score_t* mm_ptr = fuse_mm ? slot_grad_minmax_[w].RawData() : nullptr;
       if (obj_kind_ == ObjKind::kRegressionL2) {
         EnsembleLaunchRegressionL2Gradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
-            !is_constant_hessian_, exec_stream, m.init_score);
+            !is_constant_hessian_, exec_stream, m.init_score, mm_ptr);
       } else if (obj_kind_ == ObjKind::kCrossEntropy) {
         EnsembleLaunchCrossEntropyGradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, num_data_, slot_grads_[w].RawData(), slot_hess_[w].RawData(),
-            exec_stream, m.init_score);
+            exec_stream, m.init_score, mm_ptr);
       } else {
         EnsembleLaunchBinaryGradients(
             grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
             first_active, static_cast<double>(m.config.sigmoid), m.label_w_neg, m.label_w_pos,
             static_cast<double>(m.config.focal_gamma), num_data_,
-            slot_grads_[w].RawData(), slot_hess_[w].RawData(), exec_stream, m.init_score);
+            slot_grads_[w].RawData(), slot_hess_[w].RawData(), exec_stream, m.init_score, mm_ptr);
+      }
+      if (fuse_mm) {
+        const int mm_blocks = (num_data_ + ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize - 1) /
+                              ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize;
+        slot->SetPrecomputedGradMinMax(
+            mm_ptr, mm_ptr + mm_blocks, mm_ptr + 2 * mm_blocks, mm_ptr + 3 * mm_blocks,
+            slot_grads_[w].RawDataReadOnly(), slot_hess_[w].RawDataReadOnly(),
+            num_data_, mm_blocks, 0);
+      } else {
+        slot->SetPrecomputedGradMinMax(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0);
       }
 
       // Set exact standalone per-member TreeCounters & column sample.
